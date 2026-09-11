@@ -1,0 +1,20 @@
+{
+  "name": "parakh",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@9.15.0",
+  "engines": {
+    "node": ">=18.18"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @parakh/web dev",
+    "build": "pnpm -r --filter=./packages/* build && pnpm --filter @parakh/web build",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "pnpm -r lint",
+    "test": "pnpm -r test",
+    "test:core": "pnpm --filter @parakh/core test"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3"
+  }
+}

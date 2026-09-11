@@ -1,0 +1,105 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --parakh-bg-canvas: #F5F6F8;
+  --parakh-bg-surface: #FFFFFF;
+  --parakh-bg-subtle: #EBEDF1;
+  --parakh-bg-overlay: rgba(15, 23, 36, 0.55);
+  --parakh-border-default: #D7DBE3;
+  --parakh-border-strong: #B7BEC9;
+  --parakh-text-primary: #0F1724;
+  --parakh-text-secondary: #33415C;
+  --parakh-text-muted: #6B7686;
+  --parakh-text-on-accent: #FFFFFF;
+  --parakh-accent: #12695F;
+  --parakh-accent-hover: #0D5049;
+  --parakh-live: #E9A13B;
+  --parakh-destructive: #C13A3A;
+  --parakh-success: #1B8A5A;
+  --parakh-stage-bg: #0F1724;
+  --parakh-stage-text: #F5F6F8;
+  --parakh-stage-subtle: #8A93A6;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --parakh-bg-canvas: #0B121C;
+    --parakh-bg-surface: #131C29;
+    --parakh-bg-subtle: #1B2637;
+    --parakh-bg-overlay: rgba(5, 8, 13, 0.65);
+    --parakh-border-default: #2A374A;
+    --parakh-border-strong: #3C4A60;
+    --parakh-text-primary: #F5F6F8;
+    --parakh-text-secondary: #B7C0CE;
+    --parakh-text-muted: #7E8AA0;
+    --parakh-text-on-accent: #04120F;
+    --parakh-accent: #22A093;
+    --parakh-accent-hover: #2FBBAC;
+    --parakh-live: #F0B25E;
+    --parakh-destructive: #E1614F;
+    --parakh-success: #2FAE78;
+    --parakh-stage-bg: #05080D;
+    --parakh-stage-text: #F5F6F8;
+    --parakh-stage-subtle: #5D6779;
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --parakh-bg-canvas: #0B121C;
+  --parakh-bg-surface: #131C29;
+  --parakh-bg-subtle: #1B2637;
+  --parakh-bg-overlay: rgba(5, 8, 13, 0.65);
+  --parakh-border-default: #2A374A;
+  --parakh-border-strong: #3C4A60;
+  --parakh-text-primary: #F5F6F8;
+  --parakh-text-secondary: #B7C0CE;
+  --parakh-text-muted: #7E8AA0;
+  --parakh-text-on-accent: #04120F;
+  --parakh-accent: #22A093;
+  --parakh-accent-hover: #2FBBAC;
+  --parakh-live: #F0B25E;
+  --parakh-destructive: #E1614F;
+  --parakh-success: #2FAE78;
+  --parakh-stage-bg: #05080D;
+  --parakh-stage-text: #F5F6F8;
+  --parakh-stage-subtle: #5D6779;
+  color-scheme: dark;
+}
+
+* {
+  border-color: var(--parakh-border-default);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--parakh-bg-canvas);
+  color: var(--parakh-text-primary);
+  font-family: "Inter Tight", system-ui, sans-serif;
+  font-feature-settings: "cv11", "ss01";
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
