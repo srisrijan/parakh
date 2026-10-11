@@ -1,0 +1,21 @@
+{
+  "name": "parakh",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "dev": "turbo run dev --filter=@parakh/web",
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "lint": "turbo run lint",
+    "check:secrets": "node scripts/check-secrets.mjs",
+    "check:core-globals": "node scripts/check-core-globals.mjs",
+    "check:tokens": "node scripts/check-tokens.mjs",
+    "ci": "pnpm check:secrets && pnpm check:core-globals && pnpm check:tokens && pnpm typecheck && pnpm test && pnpm build",
+    "db:types": "supabase gen types typescript --project-id dvlobhsgwsyuumndhpwo --schema public > packages/core/types/database.types.ts"
+  },
+  "devDependencies": {
+    "turbo": "^2.11.7",
+    "typescript": "^5.9.3"
+  }
+}

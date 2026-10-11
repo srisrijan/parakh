@@ -1,0 +1,23 @@
+{
+  "skill_name": "parakh-ui-design",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "build the exam runner timer + question palette component for parakh. needs to work on phones too. show me the code",
+      "expected_output": "Client component(s) using tokens and Plex Mono tabular timer; palette states distinguished by shape/fill with legend; no motion, no red, reserved space; bottom sheet on mobile; 44px targets.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "Make the student results page show which questions they got wrong in red and right in green, and add a nice fade-in when the score loads",
+      "expected_output": "Pushes back on red/green for correctness (no red except destructive), uses shape/icon/label instead; allows only action-driven motion outside exam, or explains; neutral score presentation; respects results_visibility.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "I need the empty state + layout for the teacher's Library page (uploaded materials list). Teachers will have like 5-200 PDFs. Keep it on-brand.",
+      "expected_output": "Dense table/list with ingest status, real empty state pointing to upload, Fraunces (SOFT 100) page title only, Plex body, tokens only, works in day and night, no SaaS card grid, sentence case, honest status copy.",
+      "files": []
+    }
+  ]
+}
