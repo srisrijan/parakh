@@ -31,7 +31,7 @@ export function SummaryTab({ testId }: { testId: string }) {
   }
   return (
     <div className="space-y-8">
-      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border md:grid-cols-6">
+      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border sm:grid-cols-3 lg:grid-cols-6">
         {[
           ['Submitted', fmtNum(d.submissions)],
           ['Sitting now', fmtNum(d.in_progress)],
@@ -40,7 +40,7 @@ export function SummaryTab({ testId }: { testId: string }) {
           ['Range', d.lowest != null ? `${fmtNum(d.lowest, 0)}–${fmtNum(d.highest, 0)}%` : '—'],
           ['Average time', d.avg_seconds ? formatDuration(Number(d.avg_seconds)) : '—'],
         ].map(([k, v]) => (
-          <div key={k} className="bg-card px-4 py-3"><dt className="text-xs text-muted-foreground">{k}</dt><dd className="mt-0.5 font-mono text-xl tabular-nums">{v}</dd></div>
+          <div key={k} className="bg-card px-4 py-3"><dt className="text-xs text-muted-foreground">{k}</dt><dd className="font-display mt-0.5 text-2xl font-normal tabular-nums">{v}</dd></div>
         ))}
       </dl>
       <Card className="p-5"><ScoreHistogram buckets={dist.data ?? []} /></Card>

@@ -2,7 +2,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { ArrowRight, BookOpen, ClipboardList, FileUp, PenLine, Plus } from 'lucide-react';
 import Link from 'next/link';
-import { buttonVariants, Card, PageHeader, Placeholder } from '@parakh/ui';
+import { buttonVariants, EmptyState, PageHeader, Placeholder } from '@parakh/ui';
 import { StatusBadge, testPhase } from '@/components/tests/status';
 import { sb, TEST_COLUMNS, unwrap } from '@/lib/db';
 import { fmtDateTime } from '@/lib/format';
@@ -48,26 +48,32 @@ export function OverviewView() {
         </dl>
       )}
 
-      <div className="mt-8 grid gap-6 lg:grid-cols-[1fr_18rem]">
-        <section>
+      <div className="mt-8 grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_18rem] lg:gap-6">
+        <section className="min-w-0">
           <div className="mb-3 flex items-center justify-between">
             <h2 className="font-display text-xl font-medium">Recent tests</h2>
             <Link href="/teacher/tests" className="text-sm text-muted-foreground hover:text-foreground">All tests <ArrowRight className="inline size-3.5" aria-hidden /></Link>
           </div>
           {stats.isPending ? <Placeholder className="h-48" /> : !stats.data!.tests.length ? (
-            <Card className="p-6 text-sm text-muted-foreground">No tests yet. Start with a draft and add questions from your bank.</Card>
+            <EmptyState icon={<ClipboardList />} title="No tests yet"
+              action={<Link href="/teacher/tests?new=1" className={buttonVariants()}><Plus aria-hidden /> New test</Link>}>
+              Start a draft, then add questions from your bank. Nothing reaches students until you publish.
+            </EmptyState>
           ) : (
             <ul className="divide-y rounded-lg border bg-card">
               {stats.data!.tests.map((t) => {
                 const a = stats.data!.analytics.get(t.id);
                 return (
                   <li key={t.id}>
-                    <Link href={t.status === 'draft' ? `/teacher/tests/${t.id}` : `/teacher/tests/${t.id}/results`} className="flex items-center gap-3 px-4 py-3 hover:bg-accent/40">
+                    <Link href={t.status === 'draft' ? `/teacher/tests/${t.id}` : `/teacher/tests/${t.id}/results`} className="flex items-start gap-3 px-4 py-3 hover:bg-accent/40 sm:items-center">
                       <span className="min-w-0 flex-1">
                         <span className="block truncate font-medium">{t.title}</span>
-                        <span className="block text-xs text-muted-foreground">Updated {fmtDateTime(t.updated_at)}</span>
+                        <span className="block text-xs text-muted-foreground tabular-nums">
+                          Updated {fmtDateTime(t.updated_at)}
+                          {t.status !== 'draft' ? <span className="sm:hidden"> · {a?.submissions ?? 0} submitted</span> : null}
+                        </span>
                       </span>
-                      {t.status !== 'draft' ? <span className="text-sm text-muted-foreground tabular-nums">{a?.submissions ?? 0} submitted{a?.avg_percentage != null ? ` · avg ${Math.round(Number(a.avg_percentage))}%` : ''}</span> : null}
+                      {t.status !== 'draft' ? <span className="hidden text-sm text-muted-foreground tabular-nums sm:inline">{a?.submissions ?? 0} submitted{a?.avg_percentage != null ? ` · avg ${Math.round(Number(a.avg_percentage))}%` : ''}</span> : null}
                       <StatusBadge phase={testPhase(t)} />
                     </Link>
                   </li>

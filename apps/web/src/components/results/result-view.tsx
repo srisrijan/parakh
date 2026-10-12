@@ -19,7 +19,7 @@ export function ResultView({ r, studentName }: { r: Visible; studentName?: strin
   }, {}));
   return (
     <div className="space-y-8">
-      <Card className="grid gap-px overflow-hidden bg-border sm:grid-cols-4">
+      <Card className="grid grid-cols-2 gap-px overflow-hidden bg-border sm:grid-cols-4">
         {[
           ['Score', <span key="s" className="tabular-nums">{fmtNum(r.score)} <span className="text-base text-muted-foreground">/ {fmtNum(r.max_score)}</span></span>],
           ['Percentage', `${fmtNum(r.percentage)}%`],
@@ -28,7 +28,7 @@ export function ResultView({ r, studentName }: { r: Visible; studentName?: strin
         ].map(([k, v]) => (
           <div key={k as string} className="bg-card px-5 py-4">
             <p className="text-sm text-muted-foreground">{k}</p>
-            <p className="mt-1 font-mono text-2xl">{v}</p>
+            <p className="font-display mt-1 text-3xl font-normal tabular-nums">{v}</p>
           </div>
         ))}
       </Card>
@@ -79,8 +79,8 @@ function Item({ it, n, showKey }: { it: ResultItem; n: number; showKey: boolean 
   return (
     <li className="rounded-lg border bg-card p-4 sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
-        <span className="font-mono">Question {n} · {TYPE_LABEL[it.type]}</span>
-        <span className="flex items-center gap-2"><Outcome it={it} /><span className="font-mono tabular-nums text-foreground">{fmtNum(it.awarded ?? 0)} / {fmtNum(it.max)}</span></span>
+        <span>Question {n} · {TYPE_LABEL[it.type]}</span>
+        <span className="flex items-center gap-2"><Outcome it={it} /><span className="font-medium tabular-nums text-foreground">{fmtNum(it.awarded ?? 0)} / {fmtNum(it.max)}</span></span>
       </div>
       <p className="mt-3 leading-relaxed whitespace-pre-wrap">{it.stem}</p>
       {it.options.length ? (

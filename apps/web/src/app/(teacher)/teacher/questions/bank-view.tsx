@@ -14,6 +14,7 @@ import { sb, TEST_COLUMNS, toastError, unwrap } from '@/lib/db';
 import { fmtNum } from '@/lib/format';
 
 const PAGE = 50;
+const DIFFICULTY: Record<string, string> = { easy: 'Easy', medium: 'Medium', hard: 'Hard' };
 type Row = { id: string; stem: string; type: QuestionType; difficulty: string; bloom: string | null; topic: string | null; default_marks: number; version: number; source: string; folder_id: string | null; tags: string[] };
 
 export function BankView() {
@@ -76,6 +77,7 @@ export function BankView() {
   const rows = list.data?.rows ?? [];
   const allOnPage = rows.length > 0 && rows.every((r) => selected.has(r.id));
   const filtersOn = !!(debounced || type || difficulty || bloom || source || topic);
+  const clearFilters = () => { setQ(''); setType(''); setDifficulty(''); setBloom(''); setSource(''); setTopic(''); };
   const pages = Math.max(1, Math.ceil((list.data?.count ?? 0) / PAGE));
 
   return (
@@ -89,31 +91,37 @@ export function BankView() {
         </>}
       />
       <div className="grid gap-6 lg:grid-cols-[15rem_1fr]">
-        <div className="lg:border-r lg:pr-4">
+        <div className="lg:hidden">
+          <Select aria-label="Folder" value={folder ?? ''} onChange={(e) => setFolder(e.target.value || null)}>
+            <option value="">All questions</option>
+            {(folders.data ?? []).map((f) => <option key={f.id} value={f.id}>{folderPath(folders.data!, f.id)}</option>)}
+          </Select>
+        </div>
+        <div className="hidden lg:block lg:border-r lg:pr-4">
           <FolderTree selected={folder} onSelect={setFolder} allLabel="All questions" onDropItem={(fid, id) => moveTo.mutate({ ids: selected.has(id) ? [...selected] : [id], folder_id: fid })} />
         </div>
         <section className="min-w-0 space-y-3" aria-label="Questions">
-          <div className="flex flex-wrap gap-2">
-            <div className="relative min-w-56 flex-1">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-5">
+            <div className="relative col-span-full">
               <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
               <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search question text" aria-label="Search question text" className="pl-9" />
             </div>
-            <Select aria-label="Type" value={type} onChange={(e) => setType(e.target.value)} className="w-40">
+            <Select aria-label="Type" value={type} onChange={(e) => setType(e.target.value)}>
               <option value="">All types</option>
               {EDITABLE_TYPES.map((t) => <option key={t} value={t}>{TYPE_LABEL[t]}</option>)}
             </Select>
-            <Select aria-label="Difficulty" value={difficulty} onChange={(e) => setDifficulty(e.target.value)} className="w-36">
+            <Select aria-label="Difficulty" value={difficulty} onChange={(e) => setDifficulty(e.target.value)}>
               <option value="">Any difficulty</option><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option>
             </Select>
-            <Select aria-label="Bloom level" value={bloom} onChange={(e) => setBloom(e.target.value)} className="w-36">
+            <Select aria-label="Bloom level" value={bloom} onChange={(e) => setBloom(e.target.value)}>
               <option value="">Any Bloom</option>
               {['remember', 'understand', 'apply', 'analyze', 'evaluate', 'create'].map((b) => <option key={b} value={b}>{b[0]!.toUpperCase() + b.slice(1)}</option>)}
             </Select>
-            <Select aria-label="Topic" value={topic} onChange={(e) => setTopic(e.target.value)} className="w-44">
+            <Select aria-label="Topic" value={topic} onChange={(e) => setTopic(e.target.value)}>
               <option value="">Any topic</option>
               {(topics.data ?? []).map((t) => <option key={t} value={t}>{t}</option>)}
             </Select>
-            <Select aria-label="Source" value={source} onChange={(e) => setSource(e.target.value)} className="w-36">
+            <Select aria-label="Source" value={source} onChange={(e) => setSource(e.target.value)}>
               <option value="">Any source</option><option value="manual">Written</option><option value="imported">Imported</option><option value="ai_generated">AI generated</option>
             </Select>
           </div>
@@ -136,7 +144,10 @@ export function BankView() {
             <EmptyState title="Couldn't load questions">Check your connection and reload.</EmptyState>
           ) : !rows.length ? (
             filtersOn || folder ? (
-              <EmptyState icon={<Search />} title="No questions match">Try a shorter search or clear a filter.</EmptyState>
+              <EmptyState icon={<Search />} title="No questions match"
+                action={filtersOn ? <Button variant="outline" onClick={clearFilters}>Clear filters</Button> : undefined}>
+                {filtersOn ? 'Try a shorter search or clear a filter.' : 'This folder is empty. Drag questions onto it, or use “Move to folder” after selecting some.'}
+              </EmptyState>
             ) : (
               <EmptyState icon={<BookOpen />} title="Write or import your first question"
                 action={<><Link href="/teacher/questions/new" className={buttonVariants()}><Plus aria-hidden /> New question</Link><Link href="/teacher/questions/import" className={buttonVariants({ variant: 'outline' })}><FileUp aria-hidden /> Import a file</Link></>}>
@@ -149,7 +160,7 @@ export function BankView() {
                 <THead>
                   <Tr>
                     <Th className="w-10"><Checkbox aria-label="Select all on this page" checked={allOnPage} onChange={() => setSelected((s) => { const n = new Set(s); rows.forEach((r) => (allOnPage ? n.delete(r.id) : n.add(r.id))); return n; })} /></Th>
-                    <Th>Question</Th><Th>Type</Th><Th>Difficulty</Th><Th>Topic</Th><Th className="text-right">Marks</Th>
+                    <Th>Question</Th><Th className="hidden md:table-cell">Type</Th><Th className="hidden sm:table-cell">Difficulty</Th><Th className="hidden xl:table-cell">Topic</Th><Th className="text-right">Marks</Th>
                   </Tr>
                 </THead>
                 <TBody>
@@ -157,24 +168,30 @@ export function BankView() {
                     <Tr key={r.id} className="cursor-pointer hover:bg-accent/40" draggable onDragStart={(e) => e.dataTransfer.setData('application/x-parakh-item', r.id)}
                       onClick={(e) => { if ((e.target as HTMLElement).closest('input,button,a')) return; router.push(`/teacher/questions/${r.id}`); }}>
                       <Td><Checkbox aria-label="Select question" checked={selected.has(r.id)} onChange={() => setSelected((s) => { const n = new Set(s); if (n.has(r.id)) n.delete(r.id); else n.add(r.id); return n; })} /></Td>
-                      <Td className="max-w-[28rem]">
+                      <Td className="w-full max-w-[32rem]">
                         <Link href={`/teacher/questions/${r.id}`} className="line-clamp-2 hover:underline">{r.stem}</Link>
-                        <span className="mt-0.5 flex gap-2 text-xs text-muted-foreground">
+                        <span className="mt-0.5 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+                          <span className="md:hidden">{TYPE_LABEL[r.type]}</span>
+                          <span className="sm:hidden">{DIFFICULTY[r.difficulty] ?? r.difficulty}</span>
+                          {r.topic ? <span className="xl:hidden">{r.topic}</span> : null}
                           {r.version > 1 ? <span>v{r.version}</span> : null}
                           {r.source === 'imported' ? <span>Imported</span> : r.source === 'ai_generated' ? <span>AI generated</span> : null}
                           {!folder && r.folder_id && folders.data ? <span className="truncate">{folderPath(folders.data, r.folder_id)}</span> : null}
                         </span>
                       </Td>
-                      <Td className="whitespace-nowrap text-muted-foreground">{TYPE_LABEL[r.type]}</Td>
-                      <Td><Badge variant={r.difficulty === 'hard' ? 'strong' : r.difficulty === 'easy' ? 'muted' : 'outline'}>{r.difficulty}</Badge></Td>
-                      <Td className="max-w-40 truncate text-muted-foreground">{r.topic ?? '—'}</Td>
+                      <Td className="hidden whitespace-nowrap text-muted-foreground md:table-cell">{TYPE_LABEL[r.type]}</Td>
+                      <Td className="hidden sm:table-cell"><Badge variant={r.difficulty === 'hard' ? 'strong' : r.difficulty === 'easy' ? 'muted' : 'outline'}>{DIFFICULTY[r.difficulty] ?? r.difficulty}</Badge></Td>
+                      <Td className="hidden max-w-44 truncate text-muted-foreground xl:table-cell" title={r.topic ?? undefined}>{r.topic ?? '—'}</Td>
                       <Td className="text-right font-mono tabular-nums">{fmtNum(r.default_marks)}</Td>
                     </Tr>
                   ))}
                 </TBody>
               </Table>
               <div className="flex items-center justify-between border-t px-3 py-2 text-sm text-muted-foreground">
-                <span className="tabular-nums">{list.data!.count} question{list.data!.count === 1 ? '' : 's'}</span>
+                <span className="flex items-center gap-3">
+                  <span className="tabular-nums">{list.data!.count} question{list.data!.count === 1 ? '' : 's'}{filtersOn ? (list.data!.count === 1 ? ' matches' : ' match') : ''}</span>
+                  {filtersOn ? <Button size="sm" variant="link" onClick={clearFilters}>Clear filters</Button> : null}
+                </span>
                 {pages > 1 ? (
                   <div className="flex items-center gap-2">
                     <Button size="sm" variant="ghost" disabled={page === 0} onClick={() => setPage((p) => p - 1)}>Previous</Button>

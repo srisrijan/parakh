@@ -55,8 +55,9 @@ function TestCard({ t }: { t: MyTest }) {
   const last = t.attempts?.[0];
   const left = t.max_attempts - t.attempts_used;
   const canStart = t.phase === 'open' && (t.in_progress_attempt_id || left > 0);
+  const review = last?.results_visible ? `/student/results/${last.attempt_id}` : null;
   return (
-    <Card className="flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:p-5">
+    <Card className="flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:gap-6 sm:p-5">
       <div className="min-w-0 flex-1">
         {t.course_name ? <p className="text-xs text-muted-foreground">{t.course_name}</p> : null}
         <h3 className="mt-0.5 text-base font-medium">{t.title}</h3>
@@ -64,20 +65,22 @@ function TestCard({ t }: { t: MyTest }) {
           {t.question_count} questions · {fmtNum(t.total_marks)} marks · {formatDuration(t.duration_seconds)}
           {t.phase === 'upcoming' && t.opens_at ? ` · opens ${fmtDateTime(t.opens_at)}` : t.closes_at ? ` · ${t.phase === 'closed' ? 'closed' : 'closes'} ${fmtDateTime(t.closes_at)}` : ''}
         </p>
-        {last ? (
-          <p className="mt-2 text-sm">
-            Attempt {last.attempt_number}: {last.results_visible && last.score !== null ? <span className="font-mono tabular-nums">{fmtNum(last.score)} / {fmtNum(last.max_score)}</span> : <span className="text-muted-foreground">submitted, result not released yet</span>}
-            {last.results_visible ? <> · <Link href={`/student/results/${last.attempt_id}`} className="underline underline-offset-4">Review</Link></> : null}
-          </p>
-        ) : null}
+        <p className="mt-3 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm">
+          {last ? (
+            last.results_visible && last.score !== null ? (
+              <span>Scored <span className="font-semibold tabular-nums">{fmtNum(last.score)} / {fmtNum(last.max_score)}</span> on attempt {last.attempt_number}</span>
+            ) : <span className="text-muted-foreground">Attempt {last.attempt_number} submitted · result not released yet</span>
+          ) : null}
+          <span className="text-muted-foreground tabular-nums">{t.attempts_used} of {t.max_attempts} attempt{t.max_attempts === 1 ? '' : 's'} used</span>
+        </p>
       </div>
-      <div className="flex shrink-0 flex-col items-stretch gap-1 sm:items-end">
+      <div className="flex shrink-0 flex-col gap-2 sm:w-40">
         {t.in_progress_attempt_id ? (
-          <Link href={`/exam/${t.test_id}`} className={buttonVariants({ size: 'lg' })}>Resume</Link>
+          <Link href={`/exam/${t.test_id}`} className={buttonVariants({ size: 'lg' })}>Resume attempt</Link>
         ) : canStart ? (
           <Link href={`/exam/${t.test_id}`} className={buttonVariants({ size: 'lg', variant: last ? 'outline' : 'default' })}>{last ? 'Try again' : 'Start'}</Link>
         ) : null}
-        <span className="text-xs text-muted-foreground tabular-nums sm:text-right">{t.attempts_used} of {t.max_attempts} attempt{t.max_attempts === 1 ? '' : 's'} used</span>
+        {review ? <Link href={review} className={buttonVariants({ size: 'lg', variant: canStart ? 'ghost' : 'outline' })}>Review answers</Link> : null}
       </div>
     </Card>
   );
