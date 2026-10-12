@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { updateSession } from '@/lib/supabase/middleware';
+import { publicUrl } from '@/lib/public-url';
 
 const PROTECTED = ['/teacher', '/student', '/exam'];
 
@@ -7,10 +8,7 @@ export async function middleware(request: NextRequest) {
   const { response, user } = await updateSession(request);
   const path = request.nextUrl.pathname;
   if (!user && PROTECTED.some((p) => path === p || path.startsWith(p + '/'))) {
-    const url = request.nextUrl.clone();
-    url.pathname = '/login';
-    url.search = `?next=${encodeURIComponent(path + request.nextUrl.search)}`;
-    return NextResponse.redirect(url);
+    return NextResponse.redirect(publicUrl(`/login?next=${encodeURIComponent(path + request.nextUrl.search)}`, request));
   }
   return response;
 }

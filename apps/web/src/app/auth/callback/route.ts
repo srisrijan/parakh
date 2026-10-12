@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import type { EmailOtpType } from '@supabase/supabase-js';
 import { supabaseServer } from '@/lib/supabase/server';
+import { publicUrl } from '@/lib/public-url';
 
 /** Email confirmation, magic links and password-reset links land here. */
 export async function GET(request: NextRequest) {
@@ -16,5 +17,5 @@ export async function GET(request: NextRequest) {
   if (code) ok = !(await supabase.auth.exchangeCodeForSession(code)).error;
   else if (tokenHash && type) ok = !(await supabase.auth.verifyOtp({ token_hash: tokenHash, type })).error;
 
-  return NextResponse.redirect(new URL(ok ? next : '/login?error=link', url.origin));
+  return NextResponse.redirect(publicUrl(ok ? next : '/login?error=link', request));
 }
