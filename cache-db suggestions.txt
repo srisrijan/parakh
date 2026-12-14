@@ -1,0 +1,32 @@
+Some of this caching is already in place. Every page fetches its data in the browser through React Query, which keeps results in memory for 15 seconds (staleTime: 15_000 in providers.tsx). The time goes elsewhere: about 0.6 s of auth checks before each signed-in page renders, then the page's own queries after it loads, each round trip about 0.22 s. Here are ideas, biggest win first.
+
+1. Stop paying for the auth check on every page (saves ~0.4–0.6 s)
+
+At the moment, each navigation does three calls one after another: getUser() in middleware, getUser() again in the layout, then a profiles lookup.
+- Put the role and name into the login token. A Supabase Custom Access Token Hook is a small Postgres function that runs when the user signs in. It can copy role and display_name from profiles into the user's token. Middleware and layouts can then read them with getClaims(), which checks the token locally with no network call. This is the "load the info once at login" idea done the safe way. If a user's role changes, the app only sees it when their token refreshes (about an hour).
+- Never call getUser() twice per request. The middleware has already checked the user, so the layout only needs to read the claims.
+
+2. Load each page's data on the server
+
+Right now a page arrives empty, React starts in the browser, and only then do the queries go out to Supabase. Instead, the server can fetch the data and send the page with it already filled in. With React Query you use prefetchQuery on the server, then HydrationBoundary on the page. The browser cache then starts warm, so there's no loading spinner and no second round trip.
+
+3. One "bootstrap" call at login
+
+Add a single database function such as teacher_bootstrap() or student_bootstrap() that returns everything the home screen needs as one JSON response: profile, class list, recent tests and pending-grading count. The teacher overview currently makes 4 separate requests (overview-view.tsx:14-18). They run in parallel, but they're still 4 HTTP requests. The students' list_my_tests call already follows this pattern. Make the function run with the user's own permissions (SECURITY INVOKER), so your row-level security rules still apply.
+
+4. Keep data in memory longer, and keep it across reloads
+
+- Longer freshness for data that rarely changes: classes, folders, the question bank and the library could use a staleTime of about 5 minutes instead of 15 seconds. Clear the cache entry after you change something, which the mutations mostly do already. Keep live data short: results monitoring and grading queues.
+- Keep the cache through reloads: React Query has a persistence add-on (persistQueryClient) that can save the cache to IndexedDB. Your app already uses IndexedDB in idb-store.ts. After a reload, the app draws the screen from the saved data instantly and refreshes it in the background. Tag the saved cache with the user's ID, clear it on sign-out, and never save exam content or answers there.
+
+5. Load the next page before the user clicks
+
+In the teacher sidebar, start a page's query when the user hovers over its link (onMouseEnter → queryClient.prefetchQuery). By the time they click, the data is usually already there.
+
+What not to do
+
+- Don't use a browser-side cache for permissions. Cached roles are only for showing the right screen. Supabase's row-level security has to stay the real guard.
+- Don't cache anything about tests in progress beyond what the exam runner already stores for working offline.
+
+My suggested order is 1, 2, then 3. Number 1 alone removes most of the delay you feel on every click. Want me to start with the access token hook and the middleware change? I'd first confirm which signing keys your Supabase project uses, because getClaims() can only check tokens locally with the newer signing keys.
+
