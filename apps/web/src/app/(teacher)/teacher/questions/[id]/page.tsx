@@ -3,17 +3,18 @@ import { useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
 import { use } from 'react';
 import type { QuestionDraft } from '@parakh/core';
-import { EmptyState, PageHeader, Placeholder } from '@parakh/ui';
+import { EmptyState, Notice, PageHeader, Placeholder } from '@parakh/ui';
 import { QuestionEditor } from '@/components/questions/question-editor';
 import { sb } from '@/lib/db';
 
-export default function EditQuestion({ params }: { params: Promise<{ id: string }> }) {
+export default function EditQuestion({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ from?: string }> }) {
   const { id } = use(params);
+  const { from } = use(searchParams);
   const q = useQuery({
     queryKey: ['question', id],
     queryFn: async () => {
       const { data, error } = await sb().from('questions')
-        .select('id, type, stem, difficulty, bloom, topic, subtopic, tags, default_marks, default_negative, explanation, folder_id, course_id, version, is_latest, question_options(id, content, position), question_keys(correct_option_ids, accepted_answers, case_sensitive, trim_whitespace, regex_pattern, numeric_value, numeric_tolerance), test_questions(tests(title, status))')
+        .select('id, source, is_active, review_status, type, stem, difficulty, bloom, topic, subtopic, tags, default_marks, default_negative, explanation, folder_id, course_id, version, is_latest, question_options(id, content, position), question_keys(correct_option_ids, accepted_answers, case_sensitive, trim_whitespace, regex_pattern, numeric_value, numeric_tolerance), test_questions(tests(title, status))')
         .eq('id', id).maybeSingle();
       if (error) throw error;
       return data;
@@ -37,11 +38,17 @@ export default function EditQuestion({ params }: { params: Promise<{ id: string 
     },
   };
   const usedIn = (d.test_questions ?? []).map((tq: { tests: { title: string; status: string } | null }) => tq.tests).filter(Boolean) as { title: string; status: string }[];
+  const aiDraft = d.source === 'ai_generated' && !d.is_active && (d.review_status === 'draft' || d.review_status === 'needs_review');
   return (
     <>
-      <PageHeader title="Edit question" eyebrow={<>Question bank{d.version > 1 ? ` · version ${d.version}` : ''}</>} />
+      <PageHeader title="Edit question" eyebrow={<>{aiDraft ? 'Review queue' : 'Question bank'}{d.version > 1 ? ` · version ${d.version}` : ''}</>} />
+      {aiDraft ? (
+        <Notice className="mb-4">
+          This is an AI draft. Saving keeps it in the <Link href={`/teacher/questions/review?q=${d.id}`} className="underline underline-offset-4">review queue</Link>; accept it there to add it to your bank.
+        </Notice>
+      ) : null}
       {!d.is_latest ? <p className="mb-4 text-sm">This is an old version kept for a published paper. Edit the latest version from the bank instead.</p> : null}
-      <QuestionEditor key={d.id} initial={draft} questionId={d.id} version={d.version} usedIn={usedIn} />
+      <QuestionEditor key={d.id} initial={draft} questionId={d.id} version={d.version} usedIn={usedIn} returnTo={aiDraft || from === 'review' ? `/teacher/questions/review?q=${d.id}` : undefined} />
     </>
   );
 }

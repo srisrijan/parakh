@@ -12,11 +12,13 @@ import { sb, unwrap } from '@/lib/db';
 
 const BLOOMS: Bloom[] = ['remember', 'understand', 'apply', 'analyze', 'evaluate', 'create'];
 
-export function QuestionEditor({ initial, questionId, version, usedIn }: {
+export function QuestionEditor({ initial, questionId, version, usedIn, returnTo }: {
   initial: QuestionDraft;
   questionId?: string;
   version?: number;
   usedIn?: { title: string; status: string }[];
+  /** Where a plain save goes (default: the bank). The review queue passes itself. */
+  returnTo?: string;
 }) {
   const router = useRouter();
   const qc = useQueryClient();
@@ -46,7 +48,7 @@ export function QuestionEditor({ initial, questionId, version, usedIn }: {
         setD({ ...blankDraft(d.type), difficulty: d.difficulty, topic: d.topic, folder_id: d.folder_id, course_id: d.course_id, default_marks: d.default_marks });
         router.replace(`/teacher/questions/new?type=${d.type}`);
         window.scrollTo(0, 0);
-      } else router.push(r.forked || !questionId ? `/teacher/questions/${r.id}` : '/teacher/questions');
+      } else router.push(r.forked || !questionId ? `/teacher/questions/${r.id}` : returnTo ?? '/teacher/questions');
     },
     onError: (e) => setError(mapError(e).message),
   });

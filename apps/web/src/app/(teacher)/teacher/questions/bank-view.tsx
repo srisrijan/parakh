@@ -84,8 +84,9 @@ export function BankView() {
     <>
       <PageHeader
         title="Question bank"
-        description="Every question you write or import, ready to drop into a paper."
+        description="Every question you write, import or accept from the review queue, ready to drop into a paper."
         actions={<>
+          <Link href="/teacher/questions/generate" className={buttonVariants({ variant: 'outline' })}>Generate from material</Link>
           <Link href="/teacher/questions/import" className={buttonVariants({ variant: 'outline' })}><FileUp aria-hidden /> Import</Link>
           <Link href="/teacher/questions/new" className={buttonVariants()}><Plus aria-hidden /> New question</Link>
         </>}

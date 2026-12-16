@@ -1,25 +1,35 @@
 'use client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Download, FileText, MoreHorizontal, Trash2, Upload } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { Download, FileText, MoreHorizontal, RotateCw, Trash2, Upload } from 'lucide-react';
+import Link from 'next/link';
+import { useEffect, useRef, useState } from 'react';
 import {
-  Badge, Button, Dialog, EmptyState, PageHeader, Placeholder, Select, Table, TBody, Td, Th, THead, toast, Tr,
+  Badge, Button, buttonVariants, Dialog, EmptyState, PageHeader, Placeholder, Select, Spinner, Table, TBody, Td, Th, THead, toast, Tr,
 } from '@parakh/ui';
+import { RagStatus } from '@/components/rag/rag-status';
 import { FolderTree } from '@/components/folders/folder-tree';
 import { folderPath, useFolders } from '@/components/folders/use-folders';
 import { sb, toastError, unwrap } from '@/lib/db';
 import { fmtBytes, fmtDate } from '@/lib/format';
+import { useRagHealth, wakeWorker } from '@/lib/rag';
 import { ACCEPT, checkFile, uploadMaterial } from './upload';
 
 type Material = {
   id: string; title: string; source_type: string; size_bytes: number | null; status: string;
   error_message: string | null; storage_path: string | null; folder_id: string | null; created_at: string;
+  chunk_count: number; page_count: number | null;
 };
 
+/** Ingestion stages (apps/rag worker → materials.status), in teacher words. */
 const STATUS: Record<string, string> = {
-  queued: 'Uploaded · AI processing not yet enabled',
-  extracting: 'Extracting text', chunking: 'Chunking', embedding: 'Embedding', ready: 'Ready', failed: 'Failed',
+  queued: 'Waiting to be processed',
+  extracting: 'Reading the file',
+  chunking: 'Splitting into passages',
+  embedding: 'Indexing for search',
+  ready: 'Ready',
+  failed: "Couldn't process",
 };
+const IN_FLIGHT = new Set(['queued', 'extracting', 'chunking', 'embedding']);
 
 export function LibraryView() {
   const qc = useQueryClient();
@@ -31,10 +41,30 @@ export function LibraryView() {
   const materials = useQuery({
     queryKey: ['materials', folder],
     queryFn: async () => {
-      let q = sb().from('materials').select('id, title, source_type, size_bytes, status, error_message, storage_path, folder_id, created_at').order('created_at', { ascending: false });
+      let q = sb().from('materials').select('id, title, source_type, size_bytes, status, error_message, storage_path, folder_id, created_at, chunk_count, page_count').order('created_at', { ascending: false });
       if (folder) q = q.eq('folder_id', folder);
       return unwrap(await q) as Material[];
     },
+    // Realtime below is the fast path; this is the fallback while anything is being processed.
+    refetchInterval: (q) => (q.state.data?.some((m) => IN_FLIGHT.has(m.status)) ? 5000 : false),
+  });
+  const busy = (materials.data ?? []).filter((m) => IN_FLIGHT.has(m.status)).length;
+  const health = useRagHealth(busy > 0);
+
+  // Live status: the worker updates materials.status at every stage (0019 adds materials to supabase_realtime; RLS scopes events to the owner).
+  useEffect(() => {
+    const client = sb();
+    const channel = client
+      .channel('materials-status')
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'materials' }, () => qc.invalidateQueries({ queryKey: ['materials'] }))
+      .subscribe();
+    return () => { client.removeChannel(channel); };
+  }, [qc]);
+
+  const retry = useMutation({
+    mutationFn: async (m: Material) => unwrap(await sb().rpc('retry_material_ingestion', { p_material_id: m.id })),
+    onSuccess: () => { wakeWorker(); qc.invalidateQueries({ queryKey: ['materials'] }); toast('Processing again'); },
+    onError: (e) => toastError(e),
   });
 
   const move = useMutation({
@@ -63,8 +93,11 @@ export function LibraryView() {
     <>
       <PageHeader
         title="Library"
-        description="Your course material, organised in folders. Uploads are stored now; question generation from them arrives with the AI pipeline."
-        actions={<Button onClick={() => setUploadOpen(true)}><Upload aria-hidden /> Upload material</Button>}
+        description="Your course material, organised in folders. Each upload is read, split into passages and indexed, so questions can be generated from it and traced back to the page."
+        actions={<>
+          <Link href="/teacher/questions/generate" className={buttonVariants({ variant: 'outline' })}>Generate questions</Link>
+          <Button onClick={() => setUploadOpen(true)}><Upload aria-hidden /> Upload material</Button>
+        </>}
       />
       <div className="grid gap-6 lg:grid-cols-[15rem_1fr]">
         <div className="lg:border-r lg:pr-4">
@@ -72,6 +105,7 @@ export function LibraryView() {
         </div>
         <section aria-label="Materials" className="min-w-0">
           <h2 className="mb-3 text-sm text-muted-foreground">{folder ? folderPath(rows, folder) : 'All material'}</h2>
+          {busy ? <RagStatus health={health.data} need="ingest" className="mb-4" /> : null}
           {materials.isPending ? <Placeholder className="h-48" /> : materials.isError ? (
             <EmptyState title="Couldn't load your material">Check your connection and reload.</EmptyState>
           ) : !materials.data.length ? (
@@ -89,7 +123,7 @@ export function LibraryView() {
                       <Td className="max-w-72"><span className="block truncate font-medium">{m.title}</span>{!folder && m.folder_id ? <span className="block truncate text-xs text-muted-foreground">{folderPath(rows, m.folder_id)}</span> : null}</Td>
                       <Td className="font-mono text-xs uppercase">{m.source_type}</Td>
                       <Td className="text-right tabular-nums">{fmtBytes(m.size_bytes)}</Td>
-                      <Td><Badge variant={m.status === 'failed' ? 'strong' : 'muted'} title={m.error_message ?? undefined}>{STATUS[m.status] ?? m.status}</Badge></Td>
+                      <Td className="max-w-80"><StatusCell m={m} onRetry={() => retry.mutate(m)} retrying={retry.isPending && retry.variables?.id === m.id} /></Td>
                       <Td className="whitespace-nowrap text-muted-foreground">{fmtDate(m.created_at)}</Td>
                       <Td className="text-right"><RowMenu m={m} folders={rows} onMove={(fid) => move.mutate({ id: m.id, folder_id: fid })} onDownload={() => download(m)} onDelete={() => setConfirm(m)} /></Td>
                     </Tr>
@@ -106,6 +140,38 @@ export function LibraryView() {
         description="The file is removed from storage. Questions you wrote by hand are not affected."
         footer={<><Button variant="ghost" onClick={() => setConfirm(null)}>Keep it</Button><Button variant="destructive" disabled={remove.isPending} onClick={() => remove.mutate(confirm!)}><Trash2 aria-hidden /> Delete material</Button></>} />
     </>
+  );
+}
+
+function StatusCell({ m, onRetry, retrying }: { m: Material; onRetry: () => void; retrying: boolean }) {
+  if (m.status === 'ready') {
+    return (
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <Badge variant="muted">
+          Ready · <span className="tabular-nums">{m.chunk_count}</span> passage{m.chunk_count === 1 ? '' : 's'}
+          {m.page_count ? <> · <span className="tabular-nums">{m.page_count}</span> {m.source_type === 'pptx' ? 'slides' : 'pages'}</> : null}
+        </Badge>
+        <Link href={`/teacher/questions/generate?material=${m.id}`} className="text-sm underline underline-offset-4 hover:no-underline">Generate questions</Link>
+      </div>
+    );
+  }
+  if (m.status === 'failed') {
+    return (
+      <div className="space-y-1">
+        <div className="flex items-center gap-2">
+          <Badge variant="strong">{STATUS.failed}</Badge>
+          <Button variant="ghost" size="sm" onClick={onRetry} disabled={retrying}><RotateCw aria-hidden /> Try again</Button>
+        </div>
+        {m.error_message ? <p className="text-xs text-muted-foreground">{m.error_message}</p> : null}
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-1">
+      <Badge variant="muted">{m.status === 'queued' ? null : <Spinner className="size-3" label={STATUS[m.status]} />}{STATUS[m.status] ?? m.status}</Badge>
+      {/* A retryable failure goes back to the queue with a note ("Attempt 1 failed, retrying: …"). */}
+      {m.error_message ? <p className="text-xs text-muted-foreground">{m.error_message}</p> : null}
+    </div>
   );
 }
 
@@ -163,6 +229,7 @@ function UploadDialog({ open, folder, folderName, onClose }: { open: boolean; fo
       }
     }
     setBusy(false);
+    wakeWorker();
     qc.invalidateQueries({ queryKey: ['materials'] });
   }
 
@@ -200,7 +267,7 @@ function UploadDialog({ open, folder, folderName, onClose }: { open: boolean; fo
                 </div>
               ) : null}
               {it.note ? <p className="mt-1 text-xs text-muted-foreground">{it.note}</p> : null}
-              {it.state === 'done' ? <p className="mt-1 text-xs text-muted-foreground">Uploaded · AI processing not yet enabled.</p> : null}
+              {it.state === 'done' ? <p className="mt-1 text-xs text-muted-foreground">Uploaded. Processing starts in a moment; follow it in the Status column.</p> : null}
             </li>
           ))}
         </ul>

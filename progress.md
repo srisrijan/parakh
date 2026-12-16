@@ -5,19 +5,26 @@ Scope of the current push: **Phase 0 → Phase 2** of `build-plan.md`.
 
 ---
 
-## Status at a glance (2026-10-12)
+## Status at a glance (2026-12-06)
 
 | Phase | State | Notes |
 |---|---|---|
 | 0 — Foundation | ✅ Built and verified | Monorepo, auth (login / signup with role / reset), role routing, Graphite UI, seed |
 | 1 — Teacher core | ✅ Built and verified | Folders, uploads, question bank + editor (7 types), Aiken/GIFT/CSV import, test builder, scheduling preview, audiences, accommodations, proctoring profiles, publish gate |
 | 2 — Delivery | ✅ Built and verified | Student dashboard, pre-flight, runner (palette, autosave, offline queue, timer, proctoring), grading, manual marking, regrade, results, analytics, live monitor, CSV, sweeper |
-| 3+ | ⬜ Not started | RAG, live quiz, landing, entitlements, mesh |
+| 3 — RAG | 🟡 Built, verified offline | Ingestion worker, hybrid retrieval, grounded generation, review queue. Needs `SUPABASE_SECRET_KEY` + an LLM provider (D-11) in `apps/rag/.env`. Details: `docs/rag/PROGRESS.md` |
+| 4+ | ⬜ Not started | Live quiz, landing, entitlements, mesh |
 
 **Try it:** `pnpm install && pnpm dev`, open http://localhost:3000
 - Teacher: `teacher@parakh.test` / `Parakh@2026`
 - Students: `student01…40@parakh.test` / `Parakh@2026`
 - Teacher signup invite code: `PARAKH-DEMO` · class codes `OS-A26`, `DS-B26`
+
+## Session 2026-12-06 — Phase 3 RAG pipeline
+- Separate Python service `apps/rag` (FastAPI, `127.0.0.1:5600`, runs on the laptop): `pnpm dev:rag`, or `pnpm dev:all` with the web app.
+- Migration `0019_rag_pipeline.sql` applied live (embeddings → 768-d, hybrid search, DB job queue, hidden AI drafts).
+- New screens: live processing status in Library, `/teacher/questions/generate`, `/teacher/questions/review`.
+- Full log, verification and open items: **`docs/rag/PROGRESS.md`** · step-by-step: `docs/rag/STEPS.md` · fixes: `docs/rag/TROUBLESHOOTING.md` · decisions: `docs/adr/0001-rag-service.md`.
 
 ## Fix 2026-10-12 — auth pages: elements disappeared on hover
 - **Symptom:** on `/login` and `/signup`, hovering a button or link made the heading, labels and inputs vanish (reported by Srijan; reproduced in Chrome, day and night).
