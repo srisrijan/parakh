@@ -4,6 +4,9 @@
   "packageManager": "pnpm@9.15.0",
   "scripts": {
     "dev": "turbo run dev --filter=@parakh/web",
+    "dev:rag": "pnpm --filter @parakh/rag dev",
+    "dev:all": "turbo run dev --filter=@parakh/web --filter=@parakh/rag",
+    "test:rag": "pnpm --filter @parakh/rag test:py",
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",

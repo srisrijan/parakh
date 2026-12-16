@@ -137,3 +137,29 @@
 .auth-drift-reverse { animation-direction: alternate-reverse; animation-duration: 23s; }
 
 dialog::backdrop { background: color-mix(in oklch, var(--foreground) 35%, transparent); }
+
+/* Landing hero: words rise into place (adapted from the 21st.dev "Prisma hero").
+   Transform + opacity only, so no layout shift; reduced motion lands on the end state. */
+@keyframes parakh-pull-up {
+  from { transform: translate3d(0, 20px, 0); opacity: 0; }
+  to   { transform: none; opacity: 1; }
+}
+.pull-up { animation: parakh-pull-up 0.6s cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+/* Monochrome film grain for the hero panel. No hue, so it sits on either theme. */
+.hero-grain {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+/* Content laid over dark footage (landing hero video): night tokens in either theme. */
+.on-media {
+  color-scheme: dark;
+  --background: oklch(0.165 0 0);
+  --foreground: oklch(0.94 0 0);
+  --muted-foreground: oklch(0.8 0 0);
+  --accent: oklch(0.27 0 0);
+  --primary: oklch(0.94 0 0);
+  --primary-foreground: oklch(0.165 0 0);
+  --ring: oklch(0.94 0 0);
+  color: var(--foreground);
+}

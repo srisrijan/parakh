@@ -1,5 +1,5 @@
 'use client';
-import { BookOpen, ClipboardList, FolderTree, LayoutDashboard, Menu, Radio, Settings, ShieldCheck, Users, X } from 'lucide-react';
+import { BookOpen, ClipboardList, FolderTree, LayoutDashboard, ListChecks, Menu, Radio, Settings, ShieldCheck, Users, X } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
@@ -12,6 +12,7 @@ const NAV = [
   { href: '/teacher', label: 'Overview', Icon: LayoutDashboard, exact: true },
   { href: '/teacher/library', label: 'Library', Icon: FolderTree },
   { href: '/teacher/questions', label: 'Question bank', Icon: BookOpen },
+  { href: '/teacher/questions/review', label: 'Review queue', Icon: ListChecks },
   { href: '/teacher/tests', label: 'Tests', Icon: ClipboardList },
   { href: '/teacher/live', label: 'Live', Icon: Radio },
   { href: '/teacher/classes', label: 'Classes', Icon: Users },
@@ -21,10 +22,13 @@ const NAV = [
 
 function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
   const path = usePathname();
+  // The most specific match wins, so /teacher/questions/review lights "Review queue", not "Question bank".
+  const current = NAV.filter(({ href, exact }) => (exact ? path === href : path === href || path.startsWith(href + '/')))
+    .sort((a, b) => b.href.length - a.href.length)[0]?.href;
   return (
     <nav aria-label="Teacher" className="flex flex-col gap-0.5">
-      {NAV.map(({ href, label, Icon, exact }) => {
-        const active = exact ? path === href : path === href || path.startsWith(href + '/');
+      {NAV.map(({ href, label, Icon }) => {
+        const active = href === current;
         return (
           <Link
             key={href}
