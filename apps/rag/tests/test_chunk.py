@@ -1,78 +1,103 @@
-from app.ingest.chunk import BREADCRUMB_SEP, chunk_blocks, estimate_tokens, split_long
-from app.ingest.extract import Block
+import pytest
+
+from app.ingest.chunk import Chunker
+from app.ingest.extract import Page
+
+from .fakes import FakeEmbedder
+
+OS = ("The operating system schedules processes on the processor. A scheduler picks the next process from the ready queue. "
+      "Round robin scheduling gives every process a fixed time slice. Priority scheduling runs the most important process first. ")
+BIO = ("Photosynthesis converts sunlight into chemical energy in plant leaves. Chlorophyll absorbs light inside the chloroplasts. "
+       "Carbon dioxide and water become glucose and oxygen. Plants release oxygen through small pores called stomata. ")
 
 
-def para(n_tokens: int, word: str = "word", page: int | None = 1) -> Block:
-    # ~4 chars per token; "word " = 5 chars, sentences of 10 words.
-    words = max(1, int(n_tokens * 4 / 5))
-    sents = [" ".join([word] * 10) + "." for _ in range(max(1, words // 10))]
-    return Block(" ".join(s.capitalize() for s in sents), page)
+@pytest.fixture
+def chunker(settings, tokens):
+    return Chunker(settings, FakeEmbedder(), tokens)
 
 
-def test_small_sections_merge_forward_and_keep_breadcrumb():
-    blocks = [
-        Block("Unit 2", 1, "heading", 1),
-        Block("Deadlocks", 1, "heading", 2),
-        para(60),
-        Block("Banker's Algorithm", 2, "heading", 2),
-        para(60, page=2),
-    ]
-    chunks = chunk_blocks(blocks, target=800, min_tokens=250)
-    assert len(chunks) == 1  # both tiny sections in one chunk, not two fragments
-    c = chunks[0]
-    assert c.section_heading == f"Unit 2{BREADCRUMB_SEP}Deadlocks"
-    assert c.headings == ["Unit 2", "Deadlocks", "Banker's Algorithm"]
-    assert (c.page_from, c.page_to) == (1, 2)
+def md_pages(*texts):
+    return [Page(number=i + 1, markdown=t) for i, t in enumerate(texts)]
 
 
-def test_breaks_at_heading_once_chunk_is_big_enough_without_overlap():
-    blocks = [
-        Block("Paging", 1, "heading", 1),
-        para(400),
-        Block("Segmentation", 3, "heading", 1),
-        para(400, word="segment", page=3),
-    ]
-    chunks = chunk_blocks(blocks, target=800, min_tokens=250)
-    assert len(chunks) == 2
-    assert chunks[1].section_heading == "Segmentation"
-    assert chunks[1].overlap_tokens == 0  # no overlap across a topic change
-    assert "word" not in chunks[1].content
-    assert chunks[1].page_from == 3
+def test_heading_paths_pages_and_embed_text(chunker):
+    pages = md_pages(  # each section above the 150-token minimum, so they stay separate
+        "# Unit 2: Deadlocks\n\n" + OS * 5,
+        "## Banker's Algorithm\n\n" + OS * 5,
+    )
+    recs = chunker.chunk(pages)
+    assert [r.heading_path for r in recs] == [["Unit 2: Deadlocks"], ["Unit 2: Deadlocks", "Banker's Algorithm"]]
+    assert (recs[0].page_from, recs[0].page_to) == (1, 1) and (recs[1].page_from, recs[1].page_to) == (2, 2)
+    assert recs[1].embed_text.startswith("Unit 2: Deadlocks › Banker's Algorithm\n\n")
+    assert "⟦" not in recs[0].content and "⟦" not in recs[0].embed_text
+    assert recs[0].section_heading == "Unit 2: Deadlocks"
+    assert len({r.content_hash for r in recs}) == 2
 
 
-def test_size_split_carries_overlap_within_a_section():
-    blocks = [Block("Scheduling", 1, "heading", 1)] + [para(300, page=p) for p in range(1, 7)]
-    chunks = chunk_blocks(blocks, target=800, min_tokens=250, overlap_ratio=0.15)
-    assert len(chunks) >= 2
-    for c in chunks:
-        assert c.token_count <= 1000
-        assert c.section_heading == "Scheduling"
-    assert all(c.overlap_tokens > 0 for c in chunks[1:])
-    assert all(c.overlap_tokens <= 120 for c in chunks[1:])
+def test_section_spanning_pages(chunker):
+    recs = chunker.chunk(md_pages("# Paging\n\n" + OS * 2, OS * 2))
+    assert len(recs) == 1 and (recs[0].page_from, recs[0].page_to) == (1, 2)
 
 
-def test_long_paragraph_split_at_sentences():
-    text = " ".join(f"Sentence number {i} explains one idea clearly." for i in range(400))
-    pieces = split_long(text, 200)
-    assert all(estimate_tokens(p) <= 200 for p in pieces)
-    assert all(p.endswith(".") for p in pieces)
-    assert " ".join(pieces) == text
+def test_size_limits_and_overlap(chunker, settings, tokens):
+    long_text = "# Scheduling\n\n" + " ".join(f"Sentence number {i} explains scheduling detail {i} in the operating system." for i in range(300))
+    recs = chunker.chunk(md_pages(long_text))
+    assert len(recs) > 3
+    assert all(r.token_count <= settings.chunk_max_tokens + 10 for r in recs)
+    assert all(r.token_count >= settings.chunk_min_tokens for r in recs[:-1])
+    # forced cuts carry ~100 tokens of whole sentences into the next chunk
+    first_tail = recs[0].content.split(". ")[-2:]
+    assert any(s.strip(". ") in recs[1].content for s in first_tail)
 
 
-def test_tiny_tail_folds_into_previous_chunk():
-    blocks = [Block("A", 1, "heading", 1), para(700), para(40)]
-    chunks = chunk_blocks(blocks, target=800, min_tokens=250)
-    assert len(chunks) == 1
+def test_semantic_cut_at_topic_change(chunker):
+    text = "# Notes\n\n" + OS * 9 + "\n\n" + BIO * 9  # > 700 tokens, so the semantic step runs
+    recs = chunker.chunk(md_pages(text))
+    assert chunker.last_stats["semantic_distances"] > 0
+    assert len(recs) >= 2
+    mixed = [r for r in recs if "scheduler" in r.content.lower() and "chlorophyll" in r.content.lower()]
+    assert len(mixed) <= 1  # at most the overlap boundary mixes topics
 
 
-def test_embed_text_adds_breadcrumb_for_continuations():
-    blocks = [Block("Deadlocks", 1, "heading", 1)] + [para(500, page=p) for p in range(1, 4)]
-    chunks = chunk_blocks(blocks, target=800)
-    assert chunks[0].embed_text().startswith("Deadlocks")
-    assert chunks[1].embed_text().startswith("Deadlocks\n\n")
+def test_tables_and_code_are_never_split(chunker):
+    table = "| Algorithm | Idea |\n|---|---|\n" + "\n".join(f"| Algo {i} | idea number {i} about scheduling |" for i in range(8))
+    code = "```python\ndef safe(state):\n    # not a heading\n    return True\n```"
+    recs = chunker.chunk(md_pages("# Unit\n\n" + OS + "\n\n" + table + "\n\n" + code + "\n\n" + OS))
+    joined = "\n".join(r.content for r in recs)
+    assert table in joined and code in joined
+    assert all(r.heading_path == ["Unit"] for r in recs)
 
 
-def test_document_without_headings():
-    chunks = chunk_blocks([para(300, page=None) for _ in range(5)], target=800)
-    assert chunks and all(c.section_heading is None and c.page_from is None for c in chunks)
-    assert [c.index for c in chunks] == list(range(len(chunks)))
+def test_huge_table_split_by_rows_with_header(chunker, settings):
+    table = "| Term | Meaning |\n|---|---|\n" + "\n".join(f"| term{i} | a long explanation of term {i} " + "word " * 20 + "|" for i in range(80))
+    recs = chunker.chunk(md_pages("# Glossary\n\n" + table))
+    assert len(recs) > 1
+    assert all(r.content.startswith("| Term | Meaning |\n|---|---|") for r in recs)
+    assert all(r.token_count <= settings.chunk_max_tokens + 10 for r in recs)
+
+
+def test_small_sections_merge_under_parent(chunker):
+    pages = md_pages("# Unit 3\n\n## Mutex\n\nA mutex allows one thread at a time.\n\n## Semaphore\n\nA semaphore counts available resources.\n\n" + "## Monitors\n\n" + OS * 3)
+    recs = chunker.chunk(pages)
+    first = recs[0]
+    assert first.heading_path == ["Unit 3"]
+    assert "Mutex" in first.content and "Semaphore" in first.content  # sub-headings kept as text
+
+
+def test_tiny_leftovers_dropped_but_tiny_docs_kept(chunker):
+    recs = chunker.chunk(md_pages("# Title page\n\nProf. X", "# Chapter\n\n" + OS * 3))
+    assert all("Prof. X" not in r.content or r.token_count >= 50 for r in recs)
+    only = chunker.chunk(md_pages("Just one short note about paging."))
+    assert len(only) == 1
+
+
+def test_ocr_source_and_docx_without_pages(chunker):
+    recs = chunker.chunk([Page(1, "# A\n\n" + OS * 2), Page(2, BIO * 2, source="ocr")])
+    assert recs[-1].source == "ocr"
+    recs = chunker.chunk([Page(None, "# Word doc\n\n" + OS * 2)])
+    assert recs[0].page_from is None and recs[0].heading_path == ["Word doc"]
+
+
+def test_sentence_splitting_handles_abbreviations(chunker):
+    recs = chunker.chunk(md_pages("# Units\n\n" + ("See Fig. 3 for e.g. the value 3.14 used by Dr. Rao in the safe-state example. " * 40)))
+    assert "Fig. 3" in recs[0].content and "3.14" in recs[0].content

@@ -1,104 +1,185 @@
-"""Shapes for generation: the API request, and the structured output the LLM
-must return (validated by Pydantic: malformed output fails, never regex).
+"""Request shape, LLM output shapes (Pydantic) and their JSON schemas.
 
-The LLM output is deliberately one flat question shape for every type, so
-the same JSON schema works for Claude structured outputs and for OpenAI
-strict json_schema. app/generation/convert.py turns it into the exact
-QuestionDraft that save_question / private.validate_question accept.
+The JSON schemas are written by hand, not generated: strict structured-output
+modes want every property listed in `required`, `additionalProperties: false`
+and no $ref, which Pydantic's generated schemas don't guarantee across
+providers. The Pydantic models below validate the same shape.
 """
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, get_args
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-QuestionType = Literal["mcq_single", "mcq_multi", "true_false", "fill_blank", "numeric", "short_answer"]
-GENERATABLE_TYPES: tuple[str, ...] = get_args(QuestionType)
+QuestionType = Literal["mcq_single", "mcq_multi", "true_false", "fill_blank", "short_answer", "numeric"]
+GEN_TYPES: tuple[str, ...] = ("mcq_single", "mcq_multi", "true_false", "fill_blank", "short_answer", "numeric")
 Difficulty = Literal["easy", "medium", "hard"]
 Bloom = Literal["remember", "understand", "apply", "analyze", "evaluate", "create"]
-
-DEFAULT_TYPES: list[str] = ["mcq_single", "mcq_multi", "true_false", "fill_blank", "short_answer"]
-DEFAULT_DIFFICULTY: dict[str, float] = {"easy": 0.3, "medium": 0.5, "hard": 0.2}
+BLOOMS = ("remember", "understand", "apply", "analyze", "evaluate", "create")
 
 
-# ---------------------------------------------------------------------------
-# LLM output
-# ---------------------------------------------------------------------------
-
-
-class GeneratedOption(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    text: str = Field(description="Option text, as a student would see it.")
-    correct: bool = Field(description="True if this option is a correct answer.")
-
-
-class GeneratedQuestion(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    type: QuestionType
-    stem: str = Field(description="The question as it appears in the exam. Self-contained; never mentions 'the passage'.")
-    options: list[GeneratedOption] = Field(description="Choices for mcq_single, mcq_multi, true_false. Empty list for other types.")
-    accepted_answers: list[str] = Field(description="Acceptable answers for fill_blank and short_answer. Empty list for other types.")
-    numeric_value: float | None = Field(description="Correct value for numeric questions, otherwise null.")
-    numeric_tolerance: float | None = Field(description="Allowed ± error for numeric questions (0 = exact), otherwise null.")
-    difficulty: Difficulty
-    bloom: Bloom
-    topic: str = Field(description="1-4 words naming the concept tested.")
-    tags: list[str] = Field(description="1-3 short lowercase keywords.")
-    explanation: str = Field(description="1-3 sentences on why the answer is right, based on the source.")
-    source_ids: list[str] = Field(description="Ids of the source passages used, e.g. ['C2'].")
-    source_quote: str = Field(description="Exact sentence copied verbatim from a cited passage that supports the answer.")
-
-
-class GeneratedBatch(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    questions: list[GeneratedQuestion]
-
-
-# ---------------------------------------------------------------------------
-# API request
-# ---------------------------------------------------------------------------
-
-TopicStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+# ---------------------------------------------------------------- request
 
 
 class GenerateRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
     mode: Literal["material", "topic", "syllabus"] = "material"
-    material_ids: list[UUID] = Field(default_factory=list, max_length=20)
-    topic: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] | None = None
-    topics: list[TopicStr] = Field(default_factory=list, max_length=20)
-    count: int = Field(10, ge=1, le=30)
-    types: list[QuestionType] = Field(default_factory=lambda: list(DEFAULT_TYPES), min_length=1)
-    difficulty: dict[Difficulty, Annotated[float, Field(ge=0)]] | None = None
-    bloom: list[Bloom] | None = None
+    material_ids: list[UUID] = Field(default_factory=list, max_length=50)
+    topic: str | None = Field(default=None, max_length=300)
+    topics: list[str] = Field(default_factory=list, max_length=20)
+    count: int = Field(default=10, ge=1, le=30)
+    types: list[QuestionType] = Field(default_factory=lambda: ["mcq_single", "mcq_multi", "true_false", "fill_blank", "short_answer"])
+    difficulty: dict[Difficulty, float] = Field(default_factory=lambda: {"easy": 0.3, "medium": 0.5, "hard": 0.2})
     folder_id: UUID | None = None
-    instructions: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] | None = None
-    # "Regenerate this one" from the review queue (D-12: new row, old one rejected).
+    instructions: str | None = Field(default=None, max_length=1000)
     replace_question_id: UUID | None = None
 
+    @field_validator("topics")
+    @classmethod
+    def _clean_topics(cls, v: list[str]) -> list[str]:
+        out = [" ".join(t.split())[:300] for t in v if t and t.strip()]
+        return list(dict.fromkeys(out))
+
+    @field_validator("types")
+    @classmethod
+    def _types(cls, v: list[str]) -> list[str]:
+        v = list(dict.fromkeys(v))
+        if not v:
+            raise ValueError("Choose at least one question type.")
+        return v
+
+    @field_validator("difficulty")
+    @classmethod
+    def _mix(cls, v: dict[str, float]) -> dict[str, float]:
+        v = {k: float(x) for k, x in v.items() if x and x > 0}
+        total = sum(v.values())
+        if total <= 0:
+            return {"medium": 1.0}
+        return {k: x / total for k, x in v.items()}
+
     @model_validator(mode="after")
-    def _check(self) -> GenerateRequest:
+    def _mode_inputs(self) -> GenerateRequest:
         if self.replace_question_id:
             return self
         if self.mode == "material" and not self.material_ids:
             raise ValueError("Choose at least one material.")
-        if self.mode == "topic" and not self.topic:
+        if self.mode == "topic" and not (self.topic or "").strip():
             raise ValueError("Enter a topic.")
-        if self.mode == "syllabus" and not self.topics:
-            raise ValueError("Add at least one syllabus topic.")
-        if self.mode == "syllabus" and len(self.topics) > self.count:
-            raise ValueError("Ask for at least one question per syllabus topic.")
-        if self.difficulty is not None and sum(self.difficulty.values()) <= 0:
-            raise ValueError("The difficulty mix needs at least one non-zero share.")
-        self.types = list(dict.fromkeys(self.types))
+        if self.mode == "syllabus":
+            if not self.topics:
+                raise ValueError("Add at least one syllabus topic, one per line.")
+            if len(self.topics) > self.count:
+                raise ValueError("Ask for at least one question per syllabus topic.")
         return self
 
 
-class RetrieveRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
-    material_ids: list[UUID] = Field(default_factory=list, max_length=20)
-    k: int = Field(8, ge=1, le=30)
+# ---------------------------------------------------------------- LLM output: questions
+
+
+class GenOption(BaseModel):
+    text: str
+    correct: bool
+
+
+class GenQuestion(BaseModel):
+    slot: int
+    type: QuestionType
+    stem: str
+    options: list[GenOption] = Field(default_factory=list)
+    accepted_answers: list[str] = Field(default_factory=list)
+    numeric_value: float | None = None
+    numeric_tolerance: float | None = None
+    explanation: str = ""
+    difficulty: Difficulty = "medium"
+    bloom: Bloom = "understand"
+    topic: str = ""
+    tags: list[str] = Field(default_factory=list)
+    passage: str = ""
+    quote: str = ""
+
+    @field_validator("type", "difficulty", mode="before")
+    @classmethod
+    def _lower(cls, v):
+        return str(v or "").strip().lower().replace("-", "_").replace(" ", "_")
+
+    @field_validator("bloom", mode="before")
+    @classmethod
+    def _bloom(cls, v):
+        v = str(v or "").strip().lower()
+        v = {"analyse": "analyze", "analysis": "analyze", "remembering": "remember"}.get(v, v)
+        return v if v in BLOOMS else "understand"
+
+
+class QuestionBatch(BaseModel):
+    questions: list[GenQuestion]
+
+
+# ---------------------------------------------------------------- LLM output: answerability check
+
+
+class CheckResult(BaseModel):
+    slot: int
+    chosen: list[str] = Field(default_factory=list)  # option letters, for questions with options
+    verdict: Literal["supported", "not_supported", "ambiguous"]
+    reason: str = ""
+
+    @field_validator("verdict", mode="before")
+    @classmethod
+    def _verdict(cls, v):
+        v = str(v or "").strip().lower().replace(" ", "_").replace("-", "_")
+        return v if v in ("supported", "not_supported", "ambiguous") else "not_supported"
+
+
+class CheckBatch(BaseModel):
+    results: list[CheckResult]
+
+
+# ---------------------------------------------------------------- JSON schemas for response_format
+
+
+def _obj(props: dict, required: list[str] | None = None) -> dict:
+    return {"type": "object", "additionalProperties": False, "required": required or list(props), "properties": props}
+
+
+QUESTION_BATCH_SCHEMA = _obj(
+    {
+        "questions": {
+            "type": "array",
+            "items": _obj(
+                {
+                    "slot": {"type": "integer"},
+                    "type": {"type": "string", "enum": list(GEN_TYPES)},
+                    "stem": {"type": "string"},
+                    "options": {"type": "array", "items": _obj({"text": {"type": "string"}, "correct": {"type": "boolean"}})},
+                    "accepted_answers": {"type": "array", "items": {"type": "string"}},
+                    "numeric_value": {"type": ["number", "null"]},
+                    "numeric_tolerance": {"type": ["number", "null"]},
+                    "explanation": {"type": "string"},
+                    "difficulty": {"type": "string", "enum": ["easy", "medium", "hard"]},
+                    "bloom": {"type": "string", "enum": list(BLOOMS)},
+                    "topic": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "passage": {"type": "string"},
+                    "quote": {"type": "string"},
+                }
+            ),
+        }
+    }
+)
+
+CHECK_BATCH_SCHEMA = _obj(
+    {
+        "results": {
+            "type": "array",
+            "items": _obj(
+                {
+                    "slot": {"type": "integer"},
+                    "chosen": {"type": "array", "items": {"type": "string"}},
+                    "verdict": {"type": "string", "enum": ["supported", "not_supported", "ambiguous"]},
+                    "reason": {"type": "string"},
+                }
+            ),
+        }
+    }
+)

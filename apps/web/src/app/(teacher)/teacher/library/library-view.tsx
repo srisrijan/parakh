@@ -152,6 +152,8 @@ function StatusCell({ m, onRetry, retrying }: { m: Material; onRetry: () => void
           {m.page_count ? <> · <span className="tabular-nums">{m.page_count}</span> {m.source_type === 'pptx' ? 'slides' : 'pages'}</> : null}
         </Badge>
         <Link href={`/teacher/questions/generate?material=${m.id}`} className="text-sm underline underline-offset-4 hover:no-underline">Generate questions</Link>
+        {/* A ready material can carry a note, e.g. scanned pages skipped because they couldn't be read. */}
+        {m.error_message ? <p className="basis-full text-xs text-muted-foreground">{m.error_message}</p> : null}
       </div>
     );
   }
@@ -249,7 +251,7 @@ function UploadDialog({ open, folder, folderName, onClose }: { open: boolean; fo
         <p className="text-sm">Drop files here, or</p>
         <Button variant="outline" size="sm" className="mt-2" onClick={() => input.current?.click()}>Choose files</Button>
         <input ref={input} type="file" multiple hidden accept={Object.keys(ACCEPT).map((e) => '.' + e).join(',')} onChange={(e) => { add(e.target.files); e.target.value = ''; }} />
-        <p className="mt-3 text-xs text-muted-foreground">PDF, DOCX, PPTX, TXT or MD · up to 50 MB each</p>
+        <p className="mt-3 text-xs text-muted-foreground">PDF, DOCX, TXT or MD · up to 50 MB each</p>
       </div>
       {items.length ? (
         <ul className="mt-4 space-y-2">

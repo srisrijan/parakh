@@ -5,14 +5,15 @@ export const MAX_BYTES = 50 * 1024 * 1024;
 export const ACCEPT: Record<string, { type: 'pdf' | 'docx' | 'pptx' | 'txt' | 'md'; mime: string }> = {
   pdf: { type: 'pdf', mime: 'application/pdf' },
   docx: { type: 'docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
-  pptx: { type: 'pptx', mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' },
   txt: { type: 'txt', mime: 'text/plain' },
   md: { type: 'md', mime: 'text/markdown' },
 };
 
 export function checkFile(f: File): string | null {
   const ext = f.name.split('.').pop()?.toLowerCase() ?? '';
-  if (!ACCEPT[ext]) return `“${f.name}” isn't a PDF, Word (.docx), PowerPoint (.pptx), .txt or .md file.`;
+  if (!ACCEPT[ext]) return ext === 'pptx' || ext === 'ppt'
+    ? `“${f.name}” is a PowerPoint file. Save the slides as PDF and upload that.`
+    : `“${f.name}” isn't a PDF, Word (.docx), .txt or .md file.`;
   if (f.size > MAX_BYTES) return `“${f.name}” is ${(f.size / 1024 ** 2).toFixed(0)} MB. The limit is 50 MB — split it or export a smaller PDF.`;
   if (f.size === 0) return `“${f.name}” is empty.`;
   return null;

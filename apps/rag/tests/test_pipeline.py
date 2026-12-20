@@ -1,59 +1,112 @@
-"""Ingestion pipeline against a fake Supabase, with the real extractor,
-chunker and embedding model."""
+import io
 
-from app.ingest.extract import SCANNED_MESSAGE
-from app.ingest.pipeline import ClaimedJob, IngestionPipeline
-from app.supa import SupabaseError
+import pymupdf
 
-from .conftest import make_pdf
-from .fakes import FakeSupa
+from app.ingest import RetryableError
+from app.ingest.chunk import Chunker
+from app.ingest.pipeline import Pipeline
+from app.models import Job
+from app.worker import Worker
+
+from .fakes import TEACHER, FakeEmbedder, FakeStore
+from .test_extract import _image_pdf, make_pdf
 
 
-def job(**kw) -> ClaimedJob:
-    base = dict(job_id="job-1", material_id="mat-1", attempt=1, owner_id="t1", title="OS Unit 2", source_type="pdf",
-                storage_bucket="materials", storage_path="t1/mat-1/os.pdf", mime_type="application/pdf", size_bytes=1000)
+def job(source_type="pdf", **kw):
+    base = dict(job_id="j1", material_id="m1", attempt=1, owner_id=TEACHER, title="Notes", source_type=source_type,
+                storage_bucket="materials", storage_path="t/notes", mime_type=None, size_bytes=1000)
     base.update(kw)
-    return ClaimedJob(**base)
+    return Job(**base)
 
 
-async def test_pdf_goes_through_every_stage(settings, embedder):
-    supa = FakeSupa(file_bytes=make_pdf(5))
-    status = await IngestionPipeline(settings, supa, embedder).run(job())
-    assert status == "ready"
-    assert [s["p_status"] for s in supa.stages] == ["chunking", "embedding", "ready"]
-    assert supa.stages[-1]["p_chunk_count"] >= 1 and supa.stages[-1]["p_page_count"] == 5
-    assert ("delete", "material_chunks", {"material_id": "eq.mat-1"}) in supa.calls  # re-ingest replaces old chunks
-    rows = supa.inserted["material_chunks"]
-    assert len(rows) == supa.stages[-1]["p_chunk_count"]
-    r = rows[0]
-    assert r["embedding"].startswith("[") and r["embedding"].count(",") == 767  # 768 dims
-    assert r["embedding_model"] == "nomic-ai/nomic-embed-text-v1.5"
-    assert r["page_from"] == 1 and r["section_heading"].startswith("Chapter 1")
-    assert [x["chunk_index"] for x in rows] == list(range(len(rows)))
+def pipeline(settings, tokens, data=None, exc=None, reader=None):
+    store = FakeStore()
+    emb = FakeEmbedder()
+
+    async def fetch(_job):
+        if exc:
+            raise exc
+        return data
+
+    return Pipeline(settings, store, emb, Chunker(settings, emb, tokens), reader, fetch=fetch), store
 
 
-async def test_scanned_pdf_fails_permanently(settings, embedder):
-    import pymupdf
-
-    d = pymupdf.open()
-    d.new_page()
-    supa = FakeSupa(file_bytes=d.tobytes())
-    status = await IngestionPipeline(settings, supa, embedder).run(job())
-    assert status == "failed"
-    assert supa.stages[-1] == {"p_job_id": "job-1", "p_status": "failed", "p_error": SCANNED_MESSAGE, "p_retryable": False}
-
-
-async def test_missing_file_is_permanent_but_network_error_retries(settings, embedder):
-    supa = FakeSupa(download_error=SupabaseError(404, "Object not found"))
-    assert await IngestionPipeline(settings, supa, embedder).run(job()) == "failed"
-    assert supa.stages[-1]["p_retryable"] is False
-
-    supa = FakeSupa(download_error=SupabaseError(503, "upstream"))
-    assert await IngestionPipeline(settings, supa, embedder).run(job()) == "queued"
-    assert supa.stages[-1]["p_retryable"] is True
+async def test_pdf_job_writes_chunks_and_marks_ready(settings, tokens):
+    p, store = pipeline(settings, tokens, make_pdf(6).tobytes())
+    stats = await p.run(job())
+    assert "error" not in stats and stats["chunks"] >= 1 and stats["pages"] == 6
+    statuses = [s for s, *_ in store.job_status["j1"]]
+    assert statuses == ["chunking", "embedding", "ready"]
+    _, chunks, model, pages, note = store.replaced[0]
+    assert model == "fake-embed" and pages == 6 and note is None
+    assert all(c.vector is not None and len(c.vector) == 768 for c in chunks)
+    assert all("ABC College" not in c.content for c in chunks)
 
 
-async def test_unsupported_source_type(settings, embedder):
-    supa = FakeSupa()
-    assert await IngestionPipeline(settings, supa, embedder).run(job(source_type="url", storage_path=None)) == "failed"
-    assert "cannot be processed yet" in supa.stages[-1]["p_error"]
+async def test_skipped_pages_note(settings, tokens):
+    from app.ingest.ocr import PageReader
+
+    doc = pymupdf.open(stream=make_pdf(2).tobytes(), filetype="pdf")
+    doc.insert_pdf(pymupdf.open(stream=_image_pdf(None, noise=True), filetype="pdf"))
+    p, store = pipeline(settings, tokens, doc.tobytes(), reader=PageReader(200, 15, 0.8, 0.6))
+    await p.run(job())
+    note = store.replaced[0][4]
+    assert note.startswith("Page 3 was skipped")
+
+
+async def test_permanent_and_retryable_failures(settings, tokens):
+    p, store = pipeline(settings, tokens, b"garbage")
+    out = await p.run(job())
+    assert "couldn't be opened" in out["error"] and store.job_status["j1"][-1] == ("failed", out["error"], False)
+
+    p, store = pipeline(settings, tokens, exc=RetryableError("Couldn't download the file (ConnectError)."))
+    await p.run(job())
+    assert store.job_status["j1"][-1][2] is True  # retryable → back in the queue
+
+    p, store = pipeline(settings, tokens, b"x")
+    out = await p.run(job(source_type="pptx"))
+    assert "PowerPoint" in out["error"]
+
+    p, store = pipeline(settings, tokens, b"x")
+    out = await p.run(job(size_bytes=10**9))
+    assert "larger than" in out["error"]
+
+
+async def test_docx_and_txt_jobs(settings, tokens):
+    import docx
+
+    d = docx.Document()
+    d.add_heading("Unit 1", 1)
+    for _ in range(8):
+        d.add_paragraph("A process is a program in execution. The operating system keeps a process control block for it.")
+    buf = io.BytesIO()
+    d.save(buf)
+    p, store = pipeline(settings, tokens, buf.getvalue())
+    await p.run(job(source_type="docx"))
+    chunks = store.replaced[0][1]
+    assert chunks[0].heading_path == ["Unit 1"] and chunks[0].page_from is None
+
+    p, store = pipeline(settings, tokens, ("Threads share memory. " * 60).encode())
+    await p.run(job(source_type="txt"))
+    assert store.replaced[0][1]
+
+
+async def test_unexpected_error_is_retryable(settings, tokens):
+    p, store = pipeline(settings, tokens, make_pdf(2).tobytes())
+
+    def boom(_pages):
+        raise ZeroDivisionError
+
+    p.chunker.chunk = boom
+    out = await p.run(job())
+    assert "ZeroDivisionError" in out["error"] and store.job_status["j1"][-1][2] is True
+
+
+async def test_worker_claims_and_processes(settings, tokens):
+    p, store = pipeline(settings, tokens, make_pdf(2).tobytes())
+    mid = store.add_material(TEACHER, "Queued.pdf", [], status="queued")
+    store.jobs.append({"id": "j1", "material_id": mid, "status": "queued"})
+    w = Worker(store, p, 0.01)
+    assert await w.run_once() is True
+    assert await w.run_once() is False
+    assert w.processed == 1 and w.last_error is None and store.jobs[0]["status"] == "ready"

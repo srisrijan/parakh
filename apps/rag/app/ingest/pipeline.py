@@ -1,13 +1,9 @@
-"""One ingestion job: download → extract → chunk → embed → write chunks.
+"""One ingestion job: download → extract → clean → chunk → embed → write.
 
-Status moves queued → extracting → chunking → embedding → ready (or failed)
-through update_ingestion_job(), which updates the job and the material in
-one transaction, so the library page always shows the real stage.
-
-Errors:
-  ExtractionError / IngestError(permanent=True) → failed now, message shown
-      to the teacher as written (scanned PDF, wrong file type, …).
-  anything else → retried (max_attempts = 3 on the job) with a short note.
+Stages are written to the material as they happen (queued → extracting →
+chunking → embedding → ready / failed), and the web app shows them live.
+The final write swaps all of the material's chunks and marks it ready in one
+transaction, so a material is never half-updated.
 """
 
 from __future__ import annotations
@@ -15,146 +11,110 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+
+import numpy as np
 
 from ..config import Settings
-from ..embedding import Embedder, to_pgvector
-from ..logging_setup import correlation_id, log_data
-from ..supa import Supabase, SupabaseError
-from .chunk import Chunk, chunk_blocks
-from .extract import SUPPORTED, ExtractionError, extract
+from ..embedding import DOCUMENT
+from ..models import Job
+from . import IngestError, PermanentError, RetryableError
+from .clean import remove_running_lines
+from .extract import SUPPORTED, extract
+from .storage import download
 
-log = logging.getLogger("rag.ingest")
-
-
-class IngestError(Exception):
-    def __init__(self, user_message: str, permanent: bool):
-        super().__init__(user_message)
-        self.user_message = user_message
-        self.permanent = permanent
+log = logging.getLogger(__name__)
 
 
-@dataclass
-class ClaimedJob:
-    job_id: str
-    material_id: str
-    attempt: int
-    owner_id: str
-    title: str
-    source_type: str
-    storage_bucket: str
-    storage_path: str | None
-    mime_type: str | None
-    size_bytes: int | None
-
-    @classmethod
-    def from_row(cls, row: dict) -> ClaimedJob:
-        return cls(**{k: row.get(k) for k in cls.__dataclass_fields__})
+def _pages_note(skipped: list[int]) -> str | None:
+    if not skipped:
+        return None
+    if len(skipped) == 1:
+        return f"Page {skipped[0]} was skipped: it couldn't be read (handwritten or unclear scan)."
+    shown = ", ".join(str(p) for p in skipped[:15]) + ("…" if len(skipped) > 15 else "")
+    return f"{len(skipped)} pages were skipped ({shown}): they couldn't be read (handwritten or unclear scan)."
 
 
-class IngestionPipeline:
-    def __init__(self, settings: Settings, supa: Supabase, embedder: Embedder):
+class Pipeline:
+    def __init__(self, settings: Settings, store, embedder, chunker, page_reader, fetch=None):
         self.s = settings
-        self.supa = supa
+        self.store = store
         self.embedder = embedder
+        self.chunker = chunker
+        self.page_reader = page_reader
+        self._fetch = fetch or (lambda job: download(settings, job.storage_bucket, job.storage_path))
 
-    async def _stage(self, job: ClaimedJob, status: str, **kw) -> str:
-        args = {"p_job_id": job.job_id, "p_status": status}
-        args.update({f"p_{k}": v for k, v in kw.items()})
-        return await self.supa.rpc("update_ingestion_job", args)
-
-    async def run(self, job: ClaimedJob) -> str:
-        """Process one claimed job. Returns the final status written."""
-        token = correlation_id.set(f"job:{job.job_id}")
-        started = time.perf_counter()
-        log_data(log, logging.INFO, "ingestion started", material=job.material_id, title=job.title,
-                 type=job.source_type, attempt=job.attempt)
+    async def run(self, job: Job) -> dict:
+        """Process one claimed job. Never raises: failures are written to the job."""
+        t0 = time.monotonic()
         try:
-            chunks, page_count = await self._process(job)
-            status = await self._stage(job, "ready", chunk_count=len(chunks), page_count=page_count)
-            log_data(log, logging.INFO, "ingestion finished", material=job.material_id, chunks=len(chunks),
-                     pages=page_count, seconds=round(time.perf_counter() - started, 1))
-            return status
-        except (ExtractionError, IngestError) as e:
-            permanent = getattr(e, "permanent", True)
-            log_data(log, logging.WARNING, "ingestion failed", material=job.material_id, reason=e.user_message,
-                     permanent=permanent)
-            return await self._stage(job, "failed", error=e.user_message, retryable=not permanent)
-        except Exception as e:
-            log.exception("ingestion crashed for material %s", job.material_id)
-            note = f"Unexpected error ({type(e).__name__}). The service log has details."
+            stats = await self._run(job)
+            stats["seconds"] = round(time.monotonic() - t0, 1)
+            log.info("material %s ready: %s", job.material_id, stats)
+            return stats
+        except IngestError as e:
+            status = await self.store.set_job_status(job.job_id, "failed", e.message, e.retryable)
+            log.warning("material %s %s: %s", job.material_id, "requeued" if status == "queued" else "failed", e.message)
+            return {"error": e.message}
+        except Exception as e:  # bug or unexpected outage: retry, the teacher sees a short note
+            log.exception("material %s: unexpected error", job.material_id)
+            msg = f"Something went wrong while processing ({type(e).__name__})."
             try:
-                return await self._stage(job, "failed", error=note, retryable=True)
+                await self.store.set_job_status(job.job_id, "failed", msg, True)
             except Exception:
-                log.exception("could not record the failure; the job will be retried once it goes stale")
-                return "failed"
-        finally:
-            correlation_id.reset(token)
+                log.exception("couldn't record the failure for job %s", job.job_id)
+            return {"error": msg}
 
-    async def _process(self, job: ClaimedJob) -> tuple[list[Chunk], int | None]:
-        if job.source_type not in SUPPORTED:
-            raise IngestError(
-                f"“{job.source_type}” materials cannot be processed yet. Upload a PDF, DOCX, PPTX, TXT or MD file.",
-                permanent=True,
-            )
+    async def _run(self, job: Job) -> dict:
+        kind = (job.source_type or "").lower()
+        if kind not in SUPPORTED:
+            extract(b"", kind, self.s)  # raises the readable PermanentError for this type
         if not job.storage_path:
-            raise IngestError("This material has no uploaded file to process.", permanent=True)
+            raise PermanentError("This material has no uploaded file.")
         if job.size_bytes and job.size_bytes > self.s.max_file_mb * 1024 * 1024:
-            raise IngestError(f"This file is larger than {self.s.max_file_mb} MB.", permanent=True)
+            raise PermanentError(f"The file is larger than {self.s.max_file_mb} MB.")
 
-        # 1. Download
-        try:
-            data = await self.supa.download(job.storage_bucket or "materials", job.storage_path)
-        except SupabaseError as e:
-            if e.status in (400, 404):
-                raise IngestError("The uploaded file is missing from storage. Upload it again.", permanent=True) from e
-            raise IngestError(f"Could not download the file ({e.status}).", permanent=False) from e
+        data = await self._fetch(job)
+        extracted = await asyncio.to_thread(extract, data, kind, self.s, self.page_reader)
+        pages = remove_running_lines(extracted.pages) if kind == "pdf" else extracted.pages
+        if not pages:
+            raise PermanentError("No text was left after removing headers and footers.")
 
-        # 2. Extract (CPU-bound → thread)
-        doc = await asyncio.to_thread(extract, data, job.source_type)
-        log_data(log, logging.INFO, "extracted", blocks=len(doc.blocks), pages=doc.page_count, **doc.stats)
-
-        # 3. Chunk
-        await self._stage(job, "chunking", page_count=doc.page_count)
-        chunks = chunk_blocks(
-            doc.blocks,
-            target=self.s.chunk_target_tokens,
-            max_tokens=self.s.chunk_max_tokens,
-            min_tokens=self.s.chunk_min_tokens,
-            overlap_ratio=self.s.chunk_overlap_ratio,
-        )
+        await self.store.set_job_status(job.job_id, "chunking")
+        chunks = await asyncio.to_thread(self.chunker.chunk, pages)
         if not chunks:
-            raise IngestError("No readable text was found in this file.", permanent=True)
-        log_data(log, logging.INFO, "chunked", chunks=len(chunks),
-                 avg_tokens=round(sum(c.token_count for c in chunks) / len(chunks)),
-                 with_heading=sum(1 for c in chunks if c.section_heading))
+            raise PermanentError("The file has too little text to make questions from.")
 
-        # 4. Embed (CPU-bound → thread)
-        await self._stage(job, "embedding")
-        t0 = time.perf_counter()
-        vectors = await asyncio.to_thread(self.embedder.embed_documents, [c.embed_text() for c in chunks])
-        log_data(log, logging.INFO, "embedded", chunks=len(chunks), seconds=round(time.perf_counter() - t0, 1))
+        await self.store.set_job_status(job.job_id, "embedding")
+        model = self.embedder.model_name
+        try:
+            cached = await self.store.cached_vectors(job.owner_id, [c.content_hash for c in chunks], model)
+        except Exception:
+            log.warning("embedding cache lookup failed; embedding everything", exc_info=True)
+            cached = {}
+        todo = [c for c in chunks if c.content_hash not in cached]
+        if todo:
+            vecs = await asyncio.to_thread(self.embedder.embed, [c.embed_text for c in todo], DOCUMENT)
+            for c, v in zip(todo, vecs):
+                c.vector = v
+        for c in chunks:
+            if c.vector is None:
+                c.vector = cached[c.content_hash]
+            if c.vector is None or len(c.vector) != self.s.embedding_dim or not np.all(np.isfinite(c.vector)):
+                raise RetryableError("An embedding came out invalid.")
 
-        # 5. Write: replace any chunks from an earlier run of this material.
-        #    Retrieval ignores materials that are not 'ready', so a half-written
-        #    set is never visible.
-        await self.supa.delete("material_chunks", {"material_id": f"eq.{job.material_id}"})
-        rows = [
-            {
-                "material_id": job.material_id,
-                "chunk_index": c.index,
-                "content": c.content,
-                "token_count": c.token_count,
-                "page_from": c.page_from,
-                "page_to": c.page_to,
-                "section_heading": c.section_heading,
-                "embedding": to_pgvector(v),
-                "embedding_model": self.embedder.model_name,
-                "metadata": {"headings": c.headings[:20], "overlap_tokens": c.overlap_tokens},
-            }
-            for c, v in zip(chunks, vectors, strict=True)
-        ]
-        size = self.s.insert_batch_size
-        for i in range(0, len(rows), size):
-            await self.supa.insert("material_chunks", rows[i : i + size])
-        return chunks, doc.page_count
+        try:
+            await self.store.replace_chunks(job, chunks, model, extracted.page_count, _pages_note(extracted.skipped_pages))
+        except Exception as e:
+            if "foreign key" in str(e).lower():
+                raise PermanentError("The material was deleted while it was being processed.") from e
+            raise RetryableError("Couldn't save the processed material. It will be retried.") from e
+
+        return {
+            "pages": extracted.page_count,
+            "skipped_pages": extracted.skipped_pages,
+            "ocr_pages": sum(1 for p in pages if p.source == "ocr"),
+            "chunks": len(chunks),
+            "embedded": len(todo),
+            "from_cache": len(chunks) - len(todo),
+            **getattr(self.chunker, "last_stats", {}),
+        }

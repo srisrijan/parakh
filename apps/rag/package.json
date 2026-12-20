@@ -1,12 +1,12 @@
 {
   "name": "@parakh/rag",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Python RAG service (FastAPI, :5600). These scripts only wrap the venv so `pnpm dev:rag` works from the repo root. No build/typecheck/test scripts on purpose: turbo would then need Python on CI.",
+  "description": "Python RAG service (FastAPI, :5600). These scripts only wrap the venv (Windows and macOS/Linux) so `pnpm dev:rag` works from the repo root. No build/typecheck/test scripts on purpose: turbo would then need Python on CI.",
   "scripts": {
-    "setup": "python3 -m venv .venv && .venv/bin/pip install -r requirements.lock.txt && { test -f .env || cp .env.example .env; }",
-    "dev": "test -x .venv/bin/python || { echo 'apps/rag/.venv missing: run pnpm --filter @parakh/rag setup' >&2; exit 1; }; .venv/bin/python -m app",
-    "worker": ".venv/bin/python -m app.worker",
-    "test:py": ".venv/bin/python -m pytest -q"
+    "setup": "node scripts/venv.mjs setup",
+    "dev": "node scripts/venv.mjs run -m app",
+    "worker": "node scripts/venv.mjs run -m app.worker",
+    "test:py": "node scripts/venv.mjs run -m pytest -q"
   }
 }

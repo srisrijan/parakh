@@ -12,12 +12,12 @@ import { supabaseServer } from '@/lib/supabase/server';
  *
  * RAG_URL is a server-only env var. Locally it is http://127.0.0.1:5600; if the
  * web app is deployed and RAG runs on a laptop, point it at a tunnel URL
- * (docs/rag/TROUBLESHOOTING.md → "Deployed web app, RAG on my laptop").
+ * (see apps/rag/README.md).
  */
 export const RAG_URL = (process.env.RAG_URL || 'http://127.0.0.1:5600').replace(/\/+$/, '');
 
 export const RAG_DOWN =
-  "The question generator isn't running. Start it with `pnpm dev:rag` (or `cd apps/rag && .venv/bin/python -m app`) and try again.";
+  "The question generator isn't running. Start it with `pnpm dev:rag` and try again.";
 
 export async function accessToken(): Promise<string | null> {
   const supabase = await supabaseServer();

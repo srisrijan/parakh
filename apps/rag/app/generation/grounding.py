@@ -1,17 +1,17 @@
-"""Grounding check (build-plan §3.2.8): is the stated answer supported by the
-passage the model says it came from?
+"""Grounding: is each question really supported by its passage?
 
-Two independent signals, both must pass:
-  1. quote_ratio: the model copies a "source_quote" sentence. We look for it
-     in the cited passages (word-trigram containment, so whitespace /
-     punctuation / casing differences do not matter but paraphrase does).
-     A quote that is not in the passage is the classic hallucination tell.
-  2. similarity: cosine between "question + correct answer" (as a query
-     embedding) and the cited passages (document embeddings). Catches a real
-     quote stapled to an answer about something else.
-
-A failed check never deletes a question: it is saved as review_status =
-'needs_review' with the reasons, and the review queue shows them.
+Decided: two checks. A question that fails either is saved as
+"needs_review" (flagged in the review queue), never silently dropped.
+  (a) Quote check: the supporting quote the model gave must appear in the
+      passage (fuzzy, to tolerate PDF hyphenation and curly quotes).
+      Catches invented quotes.
+  (b) Answerability check: a second, cheap LLM call answers the question
+      from the passage alone, without seeing the key. If its answer differs
+      from the key, or it says the passage doesn't decide, or that several
+      options could be right, the question is flagged. Catches wrong answer
+      keys and ambiguous questions, the worst errors in an exam.
+The cosine similarity between "question + answer" and the passage is shown to
+the teacher as extra information only.
 """
 
 from __future__ import annotations
@@ -19,78 +19,77 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-import numpy as np
+from rapidfuzz import fuzz
 
-_NORMALIZE = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'", "–": "-", "—": "-", " ": " "})
-_WORDS = re.compile(r"[a-z0-9]+")
+from .convert import Converted
+from .prompts import LETTERS
+from .schemas import CheckResult
+
+_QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-", "‐": "-", "­": ""})
 
 
-def _words(text: str) -> list[str]:
-    return _WORDS.findall(text.translate(_NORMALIZE).lower())
+def norm(s: str) -> str:
+    s = (s or "").translate(_QUOTES).lower()
+    s = re.sub(r"-\s*\n\s*", "", s)  # hyphenated line breaks
+    s = re.sub(r"[*_`#|>]+", " ", s)
+    return " ".join(s.split())
 
 
-def quote_ratio(quote: str, passages: list[str]) -> float:
-    """Share of the quote's word trigrams (or words, for very short quotes)
-    found in the best-matching passage. 1.0 = verbatim."""
-    q = _words(quote)
-    if not q:
+def quote_ratio(quote: str, passage: str) -> float:
+    q, p = norm(quote), norm(passage)
+    if len(q) < 15 or not p:
         return 0.0
-    n = 3 if len(q) >= 5 else 1
-    q_grams = [tuple(q[i : i + n]) for i in range(len(q) - n + 1)]
-    best = 0.0
-    for p in passages:
-        w = _words(p)
-        grams = {tuple(w[i : i + n]) for i in range(len(w) - n + 1)}
-        if not grams:
-            continue
-        hit = sum(1 for g in q_grams if g in grams) / len(q_grams)
-        best = max(best, hit)
-        if best == 1.0:
-            break
-    return best
+    if q in p:
+        return 1.0
+    return fuzz.partial_ratio(q, p) / 100.0
 
 
 @dataclass
-class GroundingResult:
+class Grounding:
     ok: bool
     similarity: float
     quote_ratio: float
-    best_label: str | None
     reasons: list[str] = field(default_factory=list)
+    answerable: str | None = None  # the checker's verdict
 
-    def as_meta(self) -> dict:
+    def as_dict(self) -> dict:
         return {
             "ok": self.ok,
-            "similarity": round(self.similarity, 4),
-            "quote_ratio": round(self.quote_ratio, 4),
-            "best_source": self.best_label,
+            "similarity": round(self.similarity, 3),
+            "quote_ratio": round(self.quote_ratio, 3),
             "reasons": self.reasons,
+            "answerable": self.answerable,
         }
 
 
-def check(
-    *,
-    answer_vec: np.ndarray,
-    cited: dict[str, tuple[str, np.ndarray]],  # label → (passage text, document vector)
-    quote: str,
-    unknown_labels: list[str],
-    min_similarity: float,
-    min_quote_ratio: float,
-) -> GroundingResult:
+def letters_to_indexes(letters: list[str], n: int) -> set[int]:
+    out = set()
+    for x in letters:
+        x = str(x).strip().upper().rstrip(".)")[:1]
+        if x and x in LETTERS[:n]:
+            out.add(LETTERS.index(x))
+    return out
+
+
+def grade(conv: Converted, quote: str, passage: str, check: CheckResult | None, similarity: float, min_quote: float) -> Grounding:
     reasons: list[str] = []
-    if not cited:
-        return GroundingResult(False, 0.0, 0.0, None, ["cites no passage that was provided"])
+    qr = quote_ratio(quote, passage)
+    if qr < min_quote:
+        reasons.append("The supporting quote wasn't found word for word in the passage.")
 
-    sims = {label: float(np.dot(answer_vec, vec)) for label, (_, vec) in cited.items()}
-    best_label = max(sims, key=sims.get)
-    similarity = sims[best_label]
-    qr = quote_ratio(quote, [text for text, _ in cited.values()])
+    verdict = check.verdict if check else None
+    if check is None:
+        reasons.append("The answer couldn't be double-checked against the passage.")
+    elif conv.options:
+        chosen = letters_to_indexes(check.chosen, len(conv.options))
+        if check.verdict == "ambiguous":
+            reasons.append("More than one option could be correct according to the passage.")
+        elif check.verdict == "not_supported":
+            reasons.append("The passage doesn't clearly decide the answer.")
+        elif chosen != set(conv.correct):
+            got = ", ".join(conv.options[i] for i in sorted(chosen)) or "nothing"
+            reasons.append(f"Checked against the passage, the answer came out as: {got}.")
+    elif check.verdict != "supported":
+        reasons.append("The passage doesn't clearly support the expected answer.")
 
-    if unknown_labels:
-        reasons.append(f"cites passages that were not provided: {', '.join(unknown_labels)}")
-    if qr < min_quote_ratio:
-        reasons.append("the supporting quote was not found in the cited passage" if qr < 0.3
-                       else f"the supporting quote only partly matches the passage ({qr:.0%})")
-    if similarity < min_similarity:
-        reasons.append(f"the answer is only weakly related to the cited passage (similarity {similarity:.2f})")
-    return GroundingResult(not reasons, similarity, qr, best_label, reasons)
+    return Grounding(ok=not reasons, similarity=similarity, quote_ratio=qr, reasons=reasons, answerable=verdict)

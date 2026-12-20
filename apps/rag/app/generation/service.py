@@ -1,19 +1,17 @@
-"""Question generation: plan → retrieve → generate → validate → ground → save.
+"""Question generation, end to end.
 
-    prepare()  — everything that can fail fast, before the stream starts, so the
-                 browser gets a plain HTTP error: provider configured? teacher?
-                 materials ready? anything retrieved? Creates the
-                 generation_runs row (= correlation id for the whole run).
-    stream()   — runs batches of ≤ GENERATION_BATCH_SIZE questions concurrently
-                 (each batch sees different passages, so questions spread
-                 across the material) and yields one NDJSON event per saved
-                 question as soon as it is written.
-
-Event types: run · warning · question · done   (see docs/rag/STEPS.md)
-
-Every question is saved through save_generated_question() with the
-teacher's own token: same validation as the editor, owner = the teacher,
-is_active = false until accepted in the review queue.
+prepare()  runs before the response starts, so problems come back as a plain
+           HTTP error the web app shows as is: not a teacher, material not
+           ready, nothing matches the topic, today's AI budget too small.
+stream()   yields NDJSON events the web app already understands
+           (apps/web/src/lib/rag.ts):
+             run       once, with the plan
+             warning   a batch failed, a question was dropped, budget ran out
+             question  each saved question, with its grounding and source
+             done      totals
+Every question is saved as a hidden draft (review queue); nothing reaches the
+question bank until the teacher accepts it. Every run is recorded in
+generation_runs (model, prompt version, tokens, time, chunks used, result).
 """
 
 from __future__ import annotations
@@ -22,549 +20,367 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import AsyncIterator
-from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from typing import AsyncIterator, Awaitable, Callable
 
+import numpy as np
 from fastapi import HTTPException
+from rapidfuzz import fuzz
 
-from ..auth import AuthedUser
-from ..config import Settings
-from ..embedding import Embedder
-from ..ingest.chunk import estimate_tokens
-from ..logging_setup import correlation_id, log_data
-from ..retrieval import RetrievedChunk, fetch_chunks, hybrid_search, list_chunk_index, spread
-from ..supa import Supabase, SupabaseError, in_list
-from . import grounding
+from ..embedding import QUERY
+from ..models import ChunkRow
+from ..retrieval import Slot, batches, mmr, plan, relevant, spread
+from ..store import DatabaseError
 from .convert import Converted, to_draft
-from .prompts import PROMPT_VERSION, SYSTEM_PROMPT, render_batch_prompt
-from .providers import InvalidOutput, LLMProvider, LLMUsage, ProviderError, get_provider
-from .schemas import DEFAULT_DIFFICULTY, GENERATABLE_TYPES, GeneratedQuestion, GenerateRequest
+from .grounding import grade, norm
+from .llm import BudgetExhausted, LLMError, Usage
+from .prompts import CHECK_SYSTEM, GENERATE_SYSTEM, PROMPT_VERSION, check_user, generate_user
+from .schemas import CHECK_BATCH_SCHEMA, GEN_TYPES, QUESTION_BATCH_SCHEMA, CheckBatch, CheckResult, GenerateRequest, QuestionBatch
 
-log = logging.getLogger("rag.generate")
-
-MAX_CHUNKS_PER_BATCH = 6
-MAX_SOURCE_TOKENS_PER_BATCH = 5000
-
-_background: set[asyncio.Task] = set()
-
-
-# ---------------------------------------------------------------------------
-# Planning
-# ---------------------------------------------------------------------------
+log = logging.getLogger(__name__)
 
 
 @dataclass
-class Slot:
-    type: str
-    difficulty: str
-
-
-@dataclass
-class BatchTask:
-    index: int
+class Prepared:
+    req: GenerateRequest
+    claims: dict
     slots: list[Slot]
-    labels: dict[str, RetrievedChunk]  # "C1" → chunk
-    topic: str | None = None
-    bloom: list[str] | None = None
-    instructions: str | None = None
-    avoid_stems: list[str] = field(default_factory=list)
-
-
-@dataclass
-class PreparedRun:
-    run_id: str
-    provider: LLMProvider
-    tasks: list[BatchTask]
-    planned: int
+    batches: list[list[Slot]]
     material_ids: list[str]
     folder_id: str | None
-    params: dict
+    avoid: list[str]
+    existing: list[str]
     warnings: list[str] = field(default_factory=list)
-    replace: dict | None = None  # the question being regenerated
+    replace_id: str | None = None
 
 
-def allocate_difficulty(count: int, weights: dict[str, float] | None) -> list[str]:
-    """Spread difficulties so every prefix of the list keeps the requested mix."""
-    w = {k: v for k, v in (weights or DEFAULT_DIFFICULTY).items() if v > 0}
-    total = sum(w.values())
-    shares = {k: v / total for k, v in w.items()}
-    assigned = dict.fromkeys(shares, 0)
-    out: list[str] = []
-    for i in range(count):
-        k = max(shares, key=lambda d: (shares[d] * (i + 1) - assigned[d], shares[d]))
-        assigned[k] += 1
-        out.append(k)
-    return out
-
-
-def plan_slots(count: int, types: list[str], weights: dict[str, float] | None) -> list[Slot]:
-    diffs = allocate_difficulty(count, weights)
-    return [Slot(types[i % len(types)], diffs[i]) for i in range(count)]
-
-
-def group(slots: list[Slot], size: int) -> list[list[Slot]]:
-    return [slots[i : i + size] for i in range(0, len(slots), size)]
-
-
-def cap_sources(chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
-    out: list[RetrievedChunk] = []
-    total = 0
-    seen: set[str] = set()
-    for c in chunks:
-        if c.id in seen:
-            continue
-        t = c.token_count or estimate_tokens(c.content)
-        if out and (total + t > MAX_SOURCE_TOKENS_PER_BATCH or len(out) >= MAX_CHUNKS_PER_BATCH):
-            break
-        out.append(c)
-        seen.add(c.id)
-        total += t
-    return out
-
-
-def label_chunks(chunks: list[RetrievedChunk]) -> dict[str, RetrievedChunk]:
-    return {f"C{i}": c for i, c in enumerate(chunks, start=1)}
-
-
-def round_robin(hits: list[RetrievedChunk], n: int) -> list[list[RetrievedChunk]]:
-    buckets: list[list[RetrievedChunk]] = [[] for _ in range(n)]
-    for i, h in enumerate(hits):
-        buckets[i % n].append(h)
-    # Too few hits for every batch: an empty batch reuses the best ones
-    # (avoid_stems keeps the questions from repeating).
-    return [b if b else hits[:MAX_CHUNKS_PER_BATCH] for b in buckets]
-
-
-# ---------------------------------------------------------------------------
-# Service
-# ---------------------------------------------------------------------------
-
-
-class GenerationService:
-    def __init__(self, settings: Settings, supa: Supabase, embedder: Embedder):
+class Generator:
+    def __init__(self, settings, store, embedder, llm):
         self.s = settings
-        self.supa = supa
+        self.store = store
         self.embedder = embedder
+        self.llm = llm
 
-    # -- prepare ------------------------------------------------------------
-    async def prepare(self, req: GenerateRequest, user: AuthedUser) -> PreparedRun:
-        provider = get_provider(self.s)  # ProviderError(kind=config) → 503
+    # ------------------------------------------------------------------ prepare
+
+    async def prepare(self, req: GenerateRequest, claims: dict) -> Prepared:
+        s = self.s
+        if not s.llm_configured:
+            raise HTTPException(503, "No AI model is set up for writing questions: add OPENROUTER_API_KEY to apps/rag/.env and restart.")
         if not self.embedder.ready:
-            raise HTTPException(503, "The embedding model is still loading (the first start downloads ~520 MB). Try again in a minute.")
-        if not await self.supa.rpc("is_teacher", {}, token=user.token):
-            raise HTTPException(403, "Only teacher accounts can generate questions.")
+            raise HTTPException(503, "The search model is still loading. Try again in a minute.")
+        if not await self.store.is_teacher(claims):
+            raise HTTPException(403, "Only teachers can generate questions.")
 
-        bs = max(1, self.s.generation_batch_size)
+        count = min(req.count, s.gen_max_questions)
+        types = [t for t in req.types if t in GEN_TYPES] or ["mcq_single"]
         warnings: list[str] = []
-        replacing: dict | None = None
         folder_id = str(req.folder_id) if req.folder_id else None
-        material_ids = [str(m) for m in req.material_ids]
-        bloom = list(req.bloom) if req.bloom else None
+        avoid: list[str] = []
+        replace_id = None
 
         if req.replace_question_id:
-            tasks, replacing, material_ids = await self._plan_regenerate(req, user)
-            folder_id = replacing.get("folder_id")
-            planned = 1
-        else:
-            count = min(req.count, self.s.generation_max_count)
-            slots = plan_slots(count, list(req.types), req.difficulty)
-            titles = await self._ready_materials(user, material_ids, required=req.mode == "material")
-            if not material_ids:
-                material_ids = list(titles)
-            planned = count
-            tasks = []
-
-            if req.mode == "syllabus":
-                per_topic = [count // len(req.topics) + (1 if i < count % len(req.topics) else 0) for i in range(len(req.topics))]
-                cursor = 0
-                for topic, n in zip(req.topics, per_topic, strict=True):
-                    topic_slots = slots[cursor : cursor + n]
-                    cursor += n
-                    if not topic_slots:
-                        continue
-                    groups = group(topic_slots, bs)
-                    hits = await hybrid_search(self.supa, self.embedder, user.token, topic, material_ids,
-                                               k=min(MAX_CHUNKS_PER_BATCH * len(groups), 30))
-                    if not hits:
-                        warnings.append(f"Nothing in your materials matched “{topic}”, so its {n} question(s) were skipped.")
-                        planned -= n
-                        continue
-                    for g, chunks in zip(groups, round_robin(hits, len(groups)), strict=True):
-                        tasks.append(BatchTask(len(tasks), g, label_chunks(cap_sources(chunks)), topic, bloom, req.instructions))
-                if not tasks:
-                    raise HTTPException(400, "None of the syllabus topics matched anything in your materials.")
-
-            elif req.mode == "topic" or req.topic:
-                topic = req.topic or ""
-                groups = group(slots, bs)
-                hits = await hybrid_search(self.supa, self.embedder, user.token, topic, material_ids,
-                                           k=min(MAX_CHUNKS_PER_BATCH * len(groups), 30))
-                if not hits:
-                    raise HTTPException(400, f"Nothing in your processed materials matches “{topic}”.")
-                for g, chunks in zip(groups, round_robin(hits, len(groups)), strict=True):
-                    tasks.append(BatchTask(len(tasks), g, label_chunks(cap_sources(chunks)), topic, bloom, req.instructions))
-
-            else:  # material mode: spread batches across the whole document(s)
-                index = await list_chunk_index(self.supa, user.token, material_ids)
-                if not index:
-                    raise HTTPException(400, "These materials have no processed text yet.")
-                groups = group(slots, bs)
-                n = len(groups)
-                picks: list[list[str]] = []
-                for i, g in enumerate(groups):
-                    seg = index[math.floor(i * len(index) / n) : math.floor((i + 1) * len(index) / n)] or index
-                    picks.append([r["id"] for r in spread(seg, min(MAX_CHUNKS_PER_BATCH, len(g) + 1))])
-                fetched = {c.id: c for c in await fetch_chunks(self.supa, user.token, sorted({i for p in picks for i in p}), titles)}
-                for g, ids in zip(groups, picks, strict=True):
-                    chunks = [fetched[i] for i in ids if i in fetched]
-                    tasks.append(BatchTask(len(tasks), g, label_chunks(cap_sources(chunks)), None, bloom, req.instructions))
-
-        params = {
-            "request": req.model_dump(mode="json"),
-            "provider": provider.describe(),
-            "plan": [
-                {"batch": t.index, "slots": [f"{s.type}/{s.difficulty}" for s in t.slots], "chunks": [c.id for c in t.labels.values()]}
-                for t in tasks
-            ],
-        }
-        all_chunks = list(dict.fromkeys(c.id for t in tasks for c in t.labels.values()))
-        rows = await self.supa.insert(
-            "generation_runs",
-            {
-                "requested_by": user.id,
-                "kind": "question_generation",
-                "material_ids": material_ids,
-                "retrieved_chunk_ids": all_chunks,
-                "params": params,
-                "model": provider.model,
-                "prompt_version": PROMPT_VERSION,
-                "status": "running",
-            },
-            returning=True,
-        )
-        run_id = rows[0]["id"]
-        log_data(log, logging.INFO, "generation run created", run=run_id, planned=planned, batches=len(tasks),
-                 provider=provider.name, model=provider.model, mode=req.mode)
-        return PreparedRun(run_id, provider, tasks, planned, material_ids, folder_id, params, warnings, replacing)
-
-    async def _ready_materials(self, user: AuthedUser, ids: list[str], required: bool) -> dict[str, str]:
-        """{material_id: title} of the requested (or all) ready materials owned by the teacher."""
-        params = {"select": "id,title,status", "owner_id": f"eq.{user.id}"}
-        if ids:
-            params["id"] = in_list(ids)
-        rows = await self.supa.select("materials", params, token=user.token)
-        found = {r["id"]: r for r in rows}
-        if ids:
-            missing = [i for i in ids if i not in found]
+            replace_id = str(req.replace_question_id)
+            q = await self.store.load_question(claims, replace_id)
+            if not q:
+                raise HTTPException(404, "That question wasn't found.")
+            chunks = await self.store.chunks_by_ids(claims, list(q["chunk_ids"] or []))
+            if not chunks:
+                raise HTTPException(409, "This question has no source passage to write a new version from.")
+            qtype = q["type"] if q["type"] in GEN_TYPES else types[0]
+            slots = [Slot(1, chunks[0], qtype, q["difficulty"] or "medium")]
+            avoid = [q["stem"]]
+            folder_id = q["folder_id"] or folder_id
+            material_ids = [q["material_id"]] if q["material_id"] else []
+        elif req.mode == "material":
+            ids = list(dict.fromkeys(str(m) for m in req.material_ids))
+            mats = {m.id: m for m in await self.store.materials(claims, ids)}
+            missing = [i for i in ids if i not in mats]
             if missing:
-                raise HTTPException(404, "Some of the chosen materials no longer exist.")
-            not_ready = [r for r in rows if r["status"] != "ready"]
+                raise HTTPException(404, "One of the chosen materials wasn't found.")
+            not_ready = [m.title for m in mats.values() if m.status != "ready"]
             if not_ready:
-                r = not_ready[0]
-                state = "failed to process" if r["status"] == "failed" else f"is still being processed ({r['status']})"
-                raise HTTPException(409, f"“{r['title']}” {state}. Generate once it shows Ready in the library.")
-            return {r["id"]: r["title"] for r in rows}
-        ready = {r["id"]: r["title"] for r in rows if r["status"] == "ready"}
-        if not ready:
-            raise HTTPException(409, "You have no processed materials yet. Upload one in the library and wait until it shows Ready.")
-        if required:
-            raise HTTPException(400, "Choose at least one material.")
-        return ready
-
-    async def _plan_regenerate(self, req: GenerateRequest, user: AuthedUser) -> tuple[list[BatchTask], dict, list[str]]:
-        rows = await self.supa.select(
-            "questions",
-            {
-                "select": "id,type,difficulty,bloom,topic,stem,folder_id,material_id,grounding_chunk_ids,source,review_status,is_active,ai_meta",
-                "id": f"eq.{req.replace_question_id}",
-            },
-            token=user.token,
-        )
-        if not rows:
-            raise HTTPException(404, "That question no longer exists.")
-        old = rows[0]
-        if old["source"] != "ai_generated" or old["is_active"] or old["review_status"] not in ("draft", "needs_review"):
-            raise HTTPException(409, "Only AI drafts that are still waiting for review can be regenerated.")
-        if old["type"] not in GENERATABLE_TYPES:
-            raise HTTPException(409, f"{old['type']} questions cannot be regenerated.")
-
-        chunks = await fetch_chunks(self.supa, user.token, list(old.get("grounding_chunk_ids") or []))
-        if not chunks:
-            chunks = await hybrid_search(self.supa, self.embedder, user.token, old.get("topic") or old["stem"],
-                                         [old["material_id"]] if old.get("material_id") else None, k=4)
-        if not chunks:
-            raise HTTPException(409, "The passage this question came from is gone (the material was reprocessed or deleted).")
-        titles = {}
-        mids = sorted({c.material_id for c in chunks})
-        for r in await self.supa.select("materials", {"select": "id,title", "id": in_list(mids)}, token=user.token):
-            titles[r["id"]] = r["title"]
-        for c in chunks:
-            c.material_title = c.material_title or titles.get(c.material_id)
-        task = BatchTask(
-            0,
-            [Slot(old["type"], old["difficulty"])],
-            label_chunks(cap_sources(chunks)),
-            old.get("topic"),
-            [old["bloom"]] if old.get("bloom") else None,
-            req.instructions,
-            avoid_stems=[old["stem"]],
-        )
-        return [task], old, mids
-
-    # -- stream ---------------------------------------------------------------
-    async def stream(self, prep: PreparedRun, user: AuthedUser) -> AsyncIterator[dict]:
-        cid = correlation_id.set(prep.run_id)
-        started = time.perf_counter()
-        queue: asyncio.Queue = asyncio.Queue()
-        stats = {"saved": 0, "flagged": 0}
-        usage = LLMUsage()
-        models: set[str] = set()
-        problems: list[str] = []
-        errors: list[str] = []
-        sem = asyncio.Semaphore(max(1, self.s.generation_concurrency))
-        DONE = object()
-
-        async def run_one(task: BatchTask) -> None:
-            async with sem:
-                try:
-                    async for ev in self._run_batch(prep, task, user, usage, models, problems):
-                        await queue.put(ev)
-                except ProviderError as e:
-                    log_data(log, logging.WARNING, "batch failed", batch=task.index, kind=e.kind, detail=e.detail)
-                    await queue.put({"type": "warning", "batch": task.index, "kind": e.kind, "message": e.user_message})
-                except Exception:
-                    log.exception("batch %s crashed", task.index)
-                    await queue.put({"type": "warning", "batch": task.index, "kind": "internal",
-                                     "message": "Something went wrong while writing some questions. The RAG service log has details."})
-
-        workers = [asyncio.create_task(run_one(t)) for t in prep.tasks]
-
-        async def close_when_done() -> None:
-            await asyncio.gather(*workers, return_exceptions=True)
-            await queue.put(DONE)
-
-        closer = asyncio.create_task(close_when_done())
-        finished = False
-        try:
-            yield {"type": "run", "run_id": prep.run_id, "planned": prep.planned, "batches": len(prep.tasks), **prep.provider.describe()}
-            for w in prep.warnings:
-                yield {"type": "warning", "message": w}
-            while True:
-                ev = await queue.get()
-                if ev is DONE:
-                    break
-                if ev["type"] == "question":
-                    stats["saved"] += 1
-                    stats["flagged"] += int(ev["question"]["needs_review"])
-                elif ev["type"] == "warning":
-                    errors.append(ev["message"])
-                yield ev
-
-            status = "succeeded" if stats["saved"] >= prep.planned else ("partial" if stats["saved"] else "failed")
-            if prep.replace and stats["saved"]:
-                await self._retire_replaced(prep, user)
-            await self._finish(prep, status, usage, models, stats, problems, errors, started)
-            finished = True
-            yield {"type": "done", "run_id": prep.run_id, "status": status, "planned": prep.planned, **stats,
-                   "dropped": len(problems), "seconds": round(time.perf_counter() - started, 1)}
-        finally:
-            if not finished:
-                # Browser went away (or we crashed). Stop spending tokens, keep what
-                # was saved, and record the run. Runs detached: this generator may
-                # already be cancelled.
-                for w in workers:
-                    w.cancel()
-                closer.cancel()
-                status = "partial" if stats["saved"] else "failed"
-                errors.append("Stopped early: the connection to the browser closed.")
-                t = asyncio.get_running_loop().create_task(
-                    self._finish(prep, status, usage, models, stats, problems, errors, started)
-                )
-                _background.add(t)
-                t.add_done_callback(_background.discard)
-            try:
-                correlation_id.reset(cid)
-            except ValueError:
-                pass
-
-    async def _run_batch(
-        self,
-        prep: PreparedRun,
-        task: BatchTask,
-        user: AuthedUser,
-        usage: LLMUsage,
-        models: set[str],
-        problems: list[str],
-    ) -> AsyncIterator[dict]:
-        if not task.labels:
-            raise ProviderError("No passages were found for some questions.", kind="no_sources")
-
-        accepted: list[tuple[GeneratedQuestion, Converted, str]] = []
-        remaining = list(task.slots)
-        feedback: str | None = None
-        for attempt in (1, 2):
-            if not remaining:
-                break
-            sub = replace(task, slots=remaining, avoid_stems=task.avoid_stems + [c.draft["stem"] for _, c, _ in accepted])
-            prompt = render_batch_prompt(sub, feedback)
-            t0 = time.perf_counter()
-            try:
-                result = await asyncio.wait_for(
-                    prep.provider.generate(SYSTEM_PROMPT, prompt, sub), timeout=self.s.generation_timeout_seconds + 30
-                )
-            except InvalidOutput as e:
-                log_data(log, logging.WARNING, "invalid model output", batch=task.index, attempt=attempt, detail=e.detail)
-                problems.append(f"batch {task.index}: unusable output ({(e.detail or '')[:120]})")
-                feedback = (f"Your previous reply could not be used: {(e.detail or 'invalid format')[:300]}. "
-                            "Reply again with exactly the questions in the plan, following the schema.")
-                continue
-            except TimeoutError as e:
-                raise ProviderError("The model took too long to answer. Try fewer questions.", kind="network") from e
-            except ProviderError as e:
-                if e.retryable and attempt == 1:
-                    log_data(log, logging.WARNING, "retrying batch", batch=task.index, kind=e.kind)
+                raise HTTPException(409, f"“{not_ready[0]}” isn't processed yet. Wait until it says Ready.")
+            all_chunks = await self.store.material_chunks(claims, ids)
+            if not all_chunks:
+                raise HTTPException(409, "The chosen material has no text passages to write questions from.")
+            chosen = spread(all_chunks, count)
+            slots = plan(chosen, count, types, req.difficulty, s.gen_max_per_chunk)
+            material_ids = ids
+        elif req.mode == "topic":
+            ids = [str(m) for m in req.material_ids] or None
+            chosen = await self._topic_chunks(claims, req.topic.strip(), ids, count, exclude=set())
+            if not chosen:
+                raise HTTPException(404, f"Nothing in your materials matches “{req.topic.strip()}”. Try other words, or upload material on it.")
+            slots = plan(chosen, count, types, req.difficulty, s.gen_max_per_chunk)
+            material_ids = sorted({c.material_id for c in chosen})
+        else:  # syllabus
+            ids = [str(m) for m in req.material_ids] or None
+            alloc = [count // len(req.topics) + (1 if i < count % len(req.topics) else 0) for i in range(len(req.topics))]
+            used: set[str] = set()
+            slots = []
+            for topic, n in zip(req.topics, alloc):
+                chosen = await self._topic_chunks(claims, topic, ids, n, exclude=used)
+                if not chosen:
+                    warnings.append(f"Nothing in your materials matches the syllabus topic “{topic}”; it was skipped.")
                     continue
-                raise
+                used.update(c.id for c in chosen)
+                slots.extend(plan(chosen, n, types, req.difficulty, s.gen_max_per_chunk))
+            if not slots:
+                raise HTTPException(404, "None of the syllabus topics matches anything in your materials.")
+            for i, sl in enumerate(slots):
+                sl.slot = i + 1
+            material_ids = sorted({sl.chunk.material_id for sl in slots})
 
-            usage.add(result.usage)
-            models.add(result.model)
-            log_data(log, logging.INFO, "batch answered", batch=task.index, attempt=attempt, returned=len(result.batch.questions),
-                     wanted=len(remaining), seconds=round(time.perf_counter() - t0, 1), model=result.model,
-                     in_tokens=result.usage.input_tokens, out_tokens=result.usage.output_tokens)
-            round_problems: list[str] = []
-            for q in result.batch.questions:
-                if not remaining:
-                    break
-                conv, problem = to_draft(q, prep.folder_id)
-                if problem:
-                    round_problems.append(problem)
-                    continue
-                # Fill the slot of the same type if there is one, else the next slot.
-                idx = next((i for i, s in enumerate(remaining) if s.type == q.type), 0)
-                remaining.pop(idx)
-                accepted.append((q, conv, result.model))
-            if round_problems:
-                problems.extend(f"batch {task.index}: {p}" for p in round_problems)
-            if remaining:
-                why = "; ".join(dict.fromkeys(round_problems)) or "too few questions returned"
-                feedback = f"{len(remaining)} of the questions in your last reply were missing or unusable ({why[:300]}). Write them again."
-
-        if remaining:
-            problems.append(f"batch {task.index}: {len(remaining)} of {len(task.slots)} question(s) could not be generated")
-        if not accepted:
-            raise ProviderError("The model did not return any usable questions for part of this request.", kind="invalid_output")
-
-        # Grounding: embed cited passages (document side) and answers (query side).
-        labels = list(task.labels)
-        doc_vecs = await asyncio.to_thread(self.embedder.embed_documents, [task.labels[l].embed_text() for l in labels])
-        vec_by_label = dict(zip(labels, doc_vecs, strict=True))
-        ans_vecs = await asyncio.to_thread(self.embedder.embed_queries, [c.answer_text for _, c, _ in accepted])
-
-        for (q, conv, model), ans_vec in zip(accepted, ans_vecs, strict=True):
-            ids = [s.strip().upper() for s in q.source_ids if s.strip()]
-            cited = [l for l in dict.fromkeys(ids) if l in task.labels]
-            unknown = [l for l in dict.fromkeys(ids) if l not in task.labels]
-            pool = cited or labels  # nothing cited: still find the closest passage to show
-            g = grounding.check(
-                answer_vec=ans_vec,
-                cited={l: (task.labels[l].content, vec_by_label[l]) for l in pool},
-                quote=q.source_quote,
-                unknown_labels=unknown,
-                min_similarity=self.s.grounding_min_similarity,
-                min_quote_ratio=self.s.grounding_min_quote_ratio,
+        if len(slots) < count and not replace_id:
+            warnings.append(
+                f"There's only enough matching material for {len(slots)} of the {count} questions "
+                f"(at most {s.gen_max_per_chunk} per passage)."
             )
-            if not cited:
-                g.ok = False
-                g.reasons.insert(0, "did not say which passage it used")
-            best = task.labels[g.best_label] if g.best_label else next(iter(task.labels.values()))
-            chunk_ids = [task.labels[l].id for l in cited] or [best.id]
-            meta = {
-                "source_quote": q.source_quote[:600],
-                "grounding": g.as_meta(),
-                "source_labels": cited,
-                "best_chunk_id": best.id,  # the passage the review queue shows first
-                "source_pages": best.pages,  # "12" / "12–13" / None, for the queue list
-                "model": model,
-                "prompt_version": PROMPT_VERSION,
-                "batch": task.index,
-                "topic_focus": task.topic,
-            }
-            try:
-                qid = await self.supa.rpc(
-                    "save_generated_question",
-                    {
-                        "p_draft": conv.draft,
-                        "p_run_id": prep.run_id,
-                        "p_material_id": best.material_id,
-                        "p_chunk_ids": chunk_ids,
-                        "p_needs_review": not g.ok,
-                        "p_ai_meta": meta,
-                    },
-                    token=user.token,
-                )
-            except SupabaseError as e:
-                if "INVALID_QUESTION" in e.message:
-                    problems.append(f"batch {task.index}: rejected by the database ({e.message.split(':', 1)[-1].strip()})")
-                    continue
-                if e.status == 401:
-                    raise ProviderError("Your session expired during generation. Refresh and try again.", kind="auth") from e
-                raise
-            key = conv.draft.get("key", {})
-            correct = set(key.get("correct", []))
-            yield {
-                "type": "question",
-                "question": {
-                    "id": qid,
-                    "type": conv.draft["type"],
-                    "stem": conv.draft["stem"],
-                    "difficulty": conv.draft["difficulty"],
-                    "bloom": conv.draft.get("bloom"),
-                    "topic": conv.draft.get("topic"),
-                    "options": [{"content": o["content"], "correct": i in correct} for i, o in enumerate(conv.draft.get("options", []))],
-                    "accepted_answers": key.get("accepted_answers"),
-                    "numeric_value": key.get("numeric_value"),
-                    "explanation": conv.draft.get("explanation"),
-                    "needs_review": not g.ok,
-                    "grounding": g.as_meta(),
-                    "source": {
-                        "chunk_id": best.id,
-                        "material_id": best.material_id,
-                        "material_title": best.material_title,
-                        "pages": best.pages,
-                        "section": best.section_heading,
-                        "quote": q.source_quote,
-                    },
-                },
-            }
 
-    async def _retire_replaced(self, prep: PreparedRun, user: AuthedUser) -> None:
-        old = prep.replace or {}
-        meta = dict(old.get("ai_meta") or {})
-        meta["replaced_by_run"] = prep.run_id
-        try:
-            await self.supa.update("questions", {"id": f"eq.{old['id']}"}, {"review_status": "rejected", "ai_meta": meta}, token=user.token)
-        except SupabaseError:
-            log.exception("could not mark the regenerated question %s as rejected", old.get("id"))
+        # Vectors of the chosen passages, for the similarity shown to the teacher.
+        vecs = await self.store.chunk_vectors(claims, list({sl.chunk.id for sl in slots}))
+        for sl in slots:
+            if sl.chunk.vector is None:
+                sl.chunk.vector = vecs.get(sl.chunk.id)
 
-    async def _finish(self, prep, status, usage, models, stats, problems, errors, started) -> None:
-        params = dict(prep.params)
-        params["result"] = {**stats, "planned": prep.planned, "dropped": problems[:30]}
-        values = {
-            "status": status,
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "latency_ms": int((time.perf_counter() - started) * 1000),
-            "finished_at": datetime.now(UTC).isoformat(),
-            "error_message": "; ".join(dict.fromkeys(errors))[:2000] or None,
-            "params": params,
+        groups = batches(slots, s.gen_batch_size)
+        needed = 2 * len(groups)  # one generation call + one check call per batch
+        left = await self.llm.remaining()
+        if left < needed:
+            if left < 2:
+                raise HTTPException(429, f"Today's AI limit ({s.llm_daily_request_limit} requests) is used up. It resets at midnight UTC.")
+            fit = (left // 2) * s.gen_batch_size
+            raise HTTPException(
+                429,
+                f"This needs {needed} AI requests but only {left} are left today. Ask for {fit} questions or fewer, or try again after midnight UTC.",
+            )
+
+        existing = await self.store.existing_stems(claims, material_ids or None)
+        return Prepared(req, claims, slots, groups, material_ids, folder_id, avoid, existing, warnings, replace_id)
+
+    async def _topic_chunks(self, claims: dict, topic: str, material_ids: list[str] | None, n: int, exclude: set[str]) -> list[ChunkRow]:
+        s = self.s
+        qv = (await asyncio.to_thread(self.embedder.embed, [topic], QUERY))[0]
+        cands = await self.store.hybrid_search(claims, topic, qv, material_ids, s.retrieval_candidates, s.retrieval_candidates)
+        cands = [c for c in relevant(cands, s.retrieval_min_similarity) if c.id not in exclude]
+        if not cands:
+            return []
+        vecs = await self.store.chunk_vectors(claims, [c.id for c in cands])
+        for c in cands:
+            c.vector = vecs.get(c.id)
+        k = min(len(cands), max(1, n))
+        picked = mmr(cands, k, s.mmr_lambda)
+        return sorted(picked, key=lambda c: (c.material_id, c.chunk_index))
+
+    # ------------------------------------------------------------------ stream
+
+    async def stream(self, p: Prepared, user_id: str, is_disconnected: Callable[[], Awaitable[bool]]) -> AsyncIterator[dict]:
+        s = self.s
+        t0 = time.monotonic()
+        usage = Usage()
+        planned = len(p.slots)
+        saved = flagged = dropped = 0
+        stop_reason: str | None = None
+        errors: list[str] = []
+        run_stems: list[str] = list(p.avoid)
+        params = {
+            **p.req.model_dump(mode="json"),
+            "planned": planned,
+            "batches": len(p.batches),
+            "embedding_model": self.embedder.model_name,
         }
-        if models:
-            values["model"] = ", ".join(sorted(models))
+        run_id = await self.store.create_run(user_id, p.material_ids, params, self.llm.model, PROMPT_VERSION)
+        status = "failed"
         try:
-            await self.supa.update("generation_runs", {"id": f"eq.{prep.run_id}"}, values)
-        except SupabaseError:
-            log.exception("could not finalize generation run %s", prep.run_id)
-        log_data(log, logging.INFO, "generation run finished", run=prep.run_id, status=status, **stats,
-                 dropped=len(problems), in_tokens=usage.input_tokens, out_tokens=usage.output_tokens,
-                 seconds=round(time.perf_counter() - started, 1))
+            yield {"type": "run", "run_id": run_id, "planned": planned, "batches": len(p.batches), "provider": "openrouter", "model": self.llm.model}
+            for w in p.warnings:
+                yield {"type": "warning", "message": w, "kind": "plan"}
+
+            consecutive_failures = 0
+            for bi, batch in enumerate(p.batches, start=1):
+                if await is_disconnected():
+                    stop_reason = "The page was closed; generation stopped."
+                    break
+                labels: dict[str, ChunkRow] = {}
+                label_of: dict[str, str] = {}
+                for sl in batch:
+                    if sl.chunk.id not in label_of:
+                        lab = f"P{len(labels) + 1}"
+                        labels[lab] = sl.chunk
+                        label_of[sl.chunk.id] = lab
+                slot_specs = [{"slot": sl.slot, "passage": label_of[sl.chunk.id], "type": sl.type, "difficulty": sl.difficulty} for sl in batch]
+                allowed = [t for t in p.req.types if t in GEN_TYPES]
+
+                def build_user(with_schema: bool, _labels=labels, _slots=slot_specs) -> str:
+                    return generate_user(
+                        list(_labels.items()), _slots, allowed, run_stems, p.req.instructions,
+                        QUESTION_BATCH_SCHEMA if with_schema else None,
+                    )
+
+                try:
+                    out = await self.llm.complete(
+                        system=GENERATE_SYSTEM, build_user=build_user, schema_name="question_batch",
+                        schema=QUESTION_BATCH_SCHEMA, out=QuestionBatch, reasoning=s.llm_reasoning_generate, usage=usage,
+                    )
+                    consecutive_failures = 0
+                except BudgetExhausted as e:
+                    stop_reason = e.message
+                    break
+                except LLMError as e:
+                    errors.append(e.message)
+                    dropped += len(batch)
+                    yield {"type": "warning", "message": f"Batch {bi} failed: {e.message}", "batch": bi, "kind": "batch"}
+                    consecutive_failures += 1
+                    if e.fatal or consecutive_failures >= 2:
+                        stop_reason = e.message if e.fatal else "Two batches in a row failed, so generation stopped."
+                        break
+                    continue
+
+                # Match answers to slots (by slot number, else in order).
+                by_slot = {sl.slot: sl for sl in batch}
+                taken: dict[int, object] = {}
+                spare = []
+                for gq in out.questions:
+                    if gq.slot in by_slot and gq.slot not in taken:
+                        taken[gq.slot] = gq
+                    else:
+                        spare.append(gq)
+                for sl in batch:
+                    if sl.slot not in taken and spare:
+                        taken[sl.slot] = spare.pop(0)
+
+                ready: list[tuple[Slot, object, Converted, ChunkRow, bool]] = []
+                for sl in batch:
+                    gq = taken.get(sl.slot)
+                    if gq is None:
+                        dropped += 1
+                        yield {"type": "warning", "message": f"Question {sl.slot} wasn't written by the model.", "batch": bi, "kind": "dropped"}
+                        continue
+                    conv, why = to_draft(gq, p.folder_id)
+                    if conv is None:
+                        dropped += 1
+                        yield {"type": "warning", "message": f"Question {sl.slot} was dropped: {why}.", "batch": bi, "kind": "dropped"}
+                        continue
+                    stem_n = norm(conv.draft["stem"])
+                    if any(fuzz.ratio(stem_n, norm(x)) >= s.duplicate_ratio for x in run_stems):
+                        dropped += 1
+                        yield {"type": "warning", "message": f"Question {sl.slot} was dropped: it repeats another question.", "batch": bi, "kind": "dropped"}
+                        continue
+                    dup_bank = any(fuzz.ratio(stem_n, norm(x)) >= s.duplicate_ratio for x in p.existing)
+                    chunk = labels.get(gq.passage.strip().upper().strip("[]")) or sl.chunk
+                    run_stems.append(conv.draft["stem"])
+                    ready.append((sl, gq, conv, chunk, dup_bank))
+                if not ready:
+                    continue
+
+                # Answerability check: one call for the whole batch.
+                checks: dict[int, CheckResult] = {}
+                items = [
+                    {
+                        "slot": sl.slot,
+                        "passage_text": chunk.content,
+                        "stem": conv.draft["stem"],
+                        "options": conv.options,
+                        "expected": conv.expected,
+                        "multi": conv.multi,
+                    }
+                    for sl, gq, conv, chunk, _ in ready
+                ]
+                try:
+                    res = await self.llm.complete(
+                        system=CHECK_SYSTEM,
+                        build_user=lambda with_schema, _items=items: check_user(_items, CHECK_BATCH_SCHEMA if with_schema else None),
+                        schema_name="check_batch", schema=CHECK_BATCH_SCHEMA, out=CheckBatch,
+                        reasoning=s.llm_reasoning_check, usage=usage,
+                    )
+                    checks = {r.slot: r for r in res.results}
+                except BudgetExhausted as e:
+                    stop_reason = e.message
+                except LLMError as e:
+                    errors.append(e.message)
+                    yield {"type": "warning", "message": f"Batch {bi}: the answers couldn't be double-checked ({e.message}). They are flagged for review.", "batch": bi, "kind": "check"}
+
+                sims = await asyncio.to_thread(self.embedder.embed, [c.answer_text for _, _, c, _, _ in ready], QUERY)
+                for (sl, gq, conv, chunk, dup_bank), sv in zip(ready, sims):
+                    sim = float(np.dot(sv, chunk.vector)) if chunk.vector is not None else 0.0
+                    g = grade(conv, gq.quote, chunk.content, checks.get(sl.slot), sim, s.quote_min_ratio)
+                    if dup_bank:
+                        g.reasons.append("Very similar to a question you already have.")
+                        g.ok = False
+                    needs_review = not g.ok
+                    meta = {
+                        "source_quote": gq.quote.strip(),
+                        "best_chunk_id": chunk.id,
+                        "source_pages": chunk.pages,
+                        "grounding": g.as_dict(),
+                        "check": {"verdict": g.answerable, "reason": checks[sl.slot].reason if sl.slot in checks else None},
+                        "model": self.llm.model,
+                        "prompt_version": PROMPT_VERSION,
+                        "requested": {"type": sl.type, "difficulty": sl.difficulty},
+                    }
+                    try:
+                        qid = await self.store.save_question(
+                            p.claims, conv.draft, run_id, chunk.material_id, [chunk.id], needs_review, meta
+                        )
+                    except DatabaseError as e:
+                        dropped += 1
+                        errors.append(str(e)[:200])
+                        log.warning("save failed: %s", e)
+                        yield {"type": "warning", "message": f"Question {sl.slot} couldn't be saved.", "batch": bi, "kind": "save"}
+                        continue
+                    saved += 1
+                    flagged += int(needs_review)
+                    yield {"type": "question", "question": self._event_question(qid, conv, gq, g, chunk, needs_review)}
+                if stop_reason:
+                    break
+
+            if stop_reason:
+                yield {"type": "warning", "message": stop_reason, "kind": "stopped"}
+            if p.replace_id and saved:
+                try:
+                    await self.store.reject_question(p.claims, p.replace_id)
+                except Exception:
+                    log.warning("couldn't mark the replaced question rejected", exc_info=True)
+            status = "succeeded" if saved == planned else ("partial" if saved else "failed")
+            yield {
+                "type": "done", "run_id": run_id, "status": status, "planned": planned, "saved": saved,
+                "flagged": flagged, "dropped": max(0, planned - saved), "seconds": round(time.monotonic() - t0, 1),
+            }
+        finally:
+            if status == "failed" and saved:
+                status = "partial"
+            result = {"saved": saved, "flagged": flagged, "dropped": max(0, planned - saved), "llm_requests": usage.requests, "stop": stop_reason}
+            await asyncio.shield(
+                self.store.finish_run(
+                    run_id, status, sorted({sl.chunk.id for sl in p.slots}), usage.input_tokens, usage.output_tokens,
+                    int((time.monotonic() - t0) * 1000), (stop_reason or "; ".join(errors))[:1000] or None, result,
+                )
+            )
+
+    @staticmethod
+    def _event_question(qid: str, conv: Converted, gq, g, chunk: ChunkRow, needs_review: bool) -> dict:
+        d = conv.draft
+        correct = set(conv.correct)
+        return {
+            "id": qid,
+            "type": d["type"],
+            "stem": d["stem"],
+            "difficulty": d["difficulty"],
+            "bloom": d.get("bloom"),
+            "topic": d.get("topic"),
+            "options": [{"content": o, "correct": i in correct} for i, o in enumerate(conv.options)],
+            "accepted_answers": d["key"].get("accepted_answers"),
+            "numeric_value": d["key"].get("numeric_value"),
+            "explanation": d.get("explanation"),
+            "needs_review": needs_review,
+            "grounding": g.as_dict(),
+            "source": {
+                "chunk_id": chunk.id,
+                "material_id": chunk.material_id,
+                "material_title": chunk.material_title,
+                "pages": chunk.pages,
+                "section": chunk.section_heading,
+                "quote": gq.quote.strip(),
+            },
+        }

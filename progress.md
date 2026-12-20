@@ -12,7 +12,7 @@ Scope of the current push: **Phase 0 → Phase 2** of `build-plan.md`.
 | 0 — Foundation | ✅ Built and verified | Monorepo, auth (login / signup with role / reset), role routing, Graphite UI, seed |
 | 1 — Teacher core | ✅ Built and verified | Folders, uploads, question bank + editor (7 types), Aiken/GIFT/CSV import, test builder, scheduling preview, audiences, accommodations, proctoring profiles, publish gate |
 | 2 — Delivery | ✅ Built and verified | Student dashboard, pre-flight, runner (palette, autosave, offline queue, timer, proctoring), grading, manual marking, regrade, results, analytics, live monitor, CSV, sweeper |
-| 3 — RAG | 🟡 Built, verified offline | Ingestion worker, hybrid retrieval, grounded generation, review queue. Needs `SUPABASE_SECRET_KEY` + an LLM provider (D-11) in `apps/rag/.env`. Details: `docs/rag/PROGRESS.md` |
+| 3 — RAG | 🟡 Rebuilt, verified offline | New `apps/rag` (2026-12-17): local nomic embeddings, semantic chunking, OCR with handwriting rejection, hybrid retrieval, OpenRouter (Nemotron, free tier) with answer checks. Migration `0020_rag_rebuild.sql` applied to the live DB (2026-12-20). Needs a working `DATABASE_URL` in `apps/rag/.env` for the live test. Details: `apps/rag/README.md` |
 | 4+ | ⬜ Not started | Live quiz, landing, entitlements, mesh |
 
 **Try it:** `pnpm install && pnpm dev`, open http://localhost:3000
@@ -20,7 +20,7 @@ Scope of the current push: **Phase 0 → Phase 2** of `build-plan.md`.
 - Students: `student01…40@parakh.test` / `Parakh@2026`
 - Teacher signup invite code: `PARAKH-DEMO` · class codes `OS-A26`, `DS-B26`
 
-## Session 2026-12-06 — Phase 3 RAG pipeline
+## Session 2026-12-06 — Phase 3 RAG pipeline (demo; service and docs removed 2026-12-17, still in git history)
 - Separate Python service `apps/rag` (FastAPI, `127.0.0.1:5600`, runs on the laptop): `pnpm dev:rag`, or `pnpm dev:all` with the web app.
 - Migration `0019_rag_pipeline.sql` applied live (embeddings → 768-d, hybrid search, DB job queue, hidden AI drafts).
 - New screens: live processing status in Library, `/teacher/questions/generate`, `/teacher/questions/review`.

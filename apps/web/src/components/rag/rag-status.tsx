@@ -44,7 +44,7 @@ function describe(h: RagHealth, need: 'ingest' | 'generate'): { title: string; b
   if (need === 'generate' && !h.llm.configured) {
     return {
       title: 'No AI model is set up for writing questions',
-      body: <>Set <code className="font-mono text-xs">LLM_PROVIDER</code> in <code className="font-mono text-xs">apps/rag/.env</code> (see docs/rag/STEPS.md). Your material is still processed and searchable.</>,
+      body: <>Add <code className="font-mono text-xs">OPENROUTER_API_KEY</code> to <code className="font-mono text-xs">apps/rag/.env</code> and restart it. Your material is still processed and searchable.</>,
     };
   }
   return null;
